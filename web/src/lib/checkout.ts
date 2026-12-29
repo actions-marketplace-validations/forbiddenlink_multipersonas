@@ -8,6 +8,7 @@ import { isFoundingCheckoutOpen, isPlanCheckoutOpen } from "@/lib/founding-check
 import { readProfileWithEffectivePlan } from "@/lib/entitlements";
 import { PLANS, trialPeriodDays, type PlanKey } from "@/lib/plans";
 import { siteOrigin } from "@/lib/site-url";
+import * as Sentry from "@sentry/nextjs";
 
 function checkoutClient(): Stripe | null {
   const key = process.env.STRIPE_SECRET_KEY;
@@ -19,6 +20,30 @@ function offerOpen(plan: PlanKey): boolean {
   return plan === "founding" ? isFoundingCheckoutOpen() : isPlanCheckoutOpen(plan);
 }
 
+/** Past this many sessions, stop looking and leave the reservation to billing support. */
+const MAX_SESSIONS_SEARCHED = 1000;
+
+/**
+ * Find the session a reservation created when the create response was lost. Every session
+ * carries its reservation id, and creates stop 23 hours after the reservation, so listing
+ * that window settles whether one exists. Returns null when none does.
+ */
+async function findSessionForReservation(
+  stripe: Stripe,
+  reservation: { id: string; created_at: string },
+): Promise<Stripe.Checkout.Session | "too-many" | null> {
+  const reservedAt = Math.floor(Date.parse(reservation.created_at) / 1000);
+  // Five minutes of slack covers clock differences between Postgres and Stripe.
+  const created = { gte: reservedAt - 5 * 60, lte: reservedAt + 24 * 60 * 60 };
+  let searched = 0;
+  for await (const session of stripe.checkout.sessions.list({ created, limit: 100 })) {
+    if (session.metadata?.personaudit_checkout_attempt === reservation.id) return session;
+    searched += 1;
+    if (searched >= MAX_SESSIONS_SEARCHED) return "too-many";
+  }
+  return null;
+}
+
 /** Retain a reservation until Stripe proves its session can no longer charge. */
 async function openReservedCheckout(
   admin: NonNullable<ReturnType<typeof createAdminClient>>,
@@ -27,7 +52,8 @@ async function openReservedCheckout(
   plan: PlanKey,
   params: Stripe.Checkout.SessionCreateParams,
 ): Promise<Response> {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  // Three passes: link a lost session, retire it if it expired, then open a new one.
+  for (let attempt = 0; attempt < 3; attempt += 1) {
     const inserted = await admin.from("checkout_attempts").insert({
       user_id: userId,
       id: randomUUID(),
@@ -43,15 +69,28 @@ async function openReservedCheckout(
     if (reservation.session_id) {
       session = await stripe.checkout.sessions.retrieve(reservation.session_id);
     } else {
-      if (reservation.plan !== plan) {
-        return Response.json({ error: "Another checkout is already being prepared for your account. Please retry that checkout." }, { status: 409 });
-      }
       const frozen = reservation.params as unknown as Stripe.Checkout.SessionCreateParams;
       // Stripe may prune idempotency keys after 24 hours. Never retry an unknown
       // outcome past that window or let a late retry extend the session lifetime.
       if (Date.now() - Date.parse(reservation.created_at) >= 23 * 60 * 60 * 1000 ||
           typeof frozen.expires_at !== "number" || frozen.expires_at <= Date.now() / 1000 + 31 * 60) {
-        return Response.json({ error: "This checkout needs billing support before another can be opened." }, { status: 503 });
+        const found = await findSessionForReservation(stripe, reservation);
+        if (found === "too-many") {
+          Sentry.captureMessage("Checkout reservation needs billing support", { level: "error", tags: { route: "checkout", stage: "stale-reservation" } });
+          return Response.json({ error: "This checkout needs billing support before another can be opened." }, { status: 503 });
+        }
+        // Both writes require session_id to still be null, so a session linked meanwhile
+        // by the webhook is kept. A create still in flight cannot reach the buyer either:
+        // its own session_id write fails once this row is gone.
+        const pending = found
+          ? admin.from("checkout_attempts").update({ session_id: found.id })
+          : admin.from("checkout_attempts").delete();
+        const settled = await pending.eq("id", reservation.id).eq("user_id", userId).is("session_id", null).select("id");
+        if (settled.error) throw settled.error;
+        continue;
+      }
+      if (reservation.plan !== plan) {
+        return Response.json({ error: "Another checkout is already being prepared for your account. Please retry that checkout." }, { status: 409 });
       }
       const metadata = { ...frozen.metadata, personaudit_checkout_attempt: reservation.id };
       session = await stripe.checkout.sessions.create({ ...frozen, metadata }, {
@@ -90,21 +129,30 @@ async function openReservedCheckout(
   throw new Error("Checkout reservation changed; retry");
 }
 
+/** Subscription states that can no longer bill. Anything else may still charge or recover. */
+const TERMINAL_SUBSCRIPTION_STATUSES: ReadonlySet<string> = new Set(["canceled", "incomplete_expired"]);
+
 /**
- * The free trial is for a first subscription only. A customer who trialled, cancelled
- * and came back would otherwise get a fresh 14 days on every checkout. A customer id is
- * only stored once a subscription event has been processed, so a missing id means no
- * prior subscription. If Stripe cannot be read, the trial is withheld rather than
- * granted twice; the buyer still sees the exact terms on Stripe's page before paying.
+ * Reads the customer's subscription history once. It answers two questions:
+ * - `blocking`: is any subscription still alive in Stripe? The profile plan is derived
+ *   from the effective plan, so it reads free after a past_due grace window lapses while
+ *   Stripe can keep retrying that invoice. Opening a second subscription then risks a
+ *   double charge if the old one recovers. A customer id is only stored once a
+ *   subscription event has been processed, so a missing id means nothing to check.
+ * - `hadAny`: has this customer ever subscribed? The free trial is for a first
+ *   subscription only, so a returning customer gets none.
+ * Throws if Stripe cannot be read; the caller fails closed.
  */
-async function hadSubscription(stripe: Stripe, customerId: string | null | undefined): Promise<boolean> {
-  if (!customerId) return false;
-  try {
-    const page = await stripe.subscriptions.list({ customer: customerId, status: "all", limit: 1 });
-    return page.data.length > 0;
-  } catch {
-    return true;
-  }
+async function readSubscriptionHistory(
+  stripe: Stripe,
+  customerId: string | null | undefined,
+): Promise<{ blocking: boolean; hadAny: boolean }> {
+  if (!customerId) return { blocking: false, hadAny: false };
+  const page = await stripe.subscriptions.list({ customer: customerId, status: "all", limit: 100 });
+  return {
+    blocking: page.data.some((subscription) => !TERMINAL_SUBSCRIPTION_STATUSES.has(subscription.status)),
+    hadAny: page.data.length > 0,
+  };
 }
 
 /**
@@ -147,12 +195,28 @@ export async function startPlanCheckout(plan: PlanKey): Promise<Response> {
 
   const origin = siteOrigin();
   const metadata = { personaudit_plan: plan, supabase_user_id: user.id };
-  const trialDays = (await hadSubscription(stripe, profile.stripe_customer_id)) ? 0 : trialPeriodDays();
+  let history: Awaited<ReturnType<typeof readSubscriptionHistory>>;
+  try {
+    history = await readSubscriptionHistory(stripe, profile.stripe_customer_id);
+  } catch (error) {
+    // Fail closed: a blocked checkout is a retry, a missed past_due subscription is a double charge.
+    Sentry.captureException(error, { tags: { route: "checkout", stage: "subscription-guard" } });
+    return Response.json({ error: "Could not verify your billing status. Please try again shortly." }, { status: 503 });
+  }
+  if (history.blocking) {
+    return Response.json(
+      { error: "Your account already has a subscription in Stripe that needs attention. Use Manage billing in Settings to update your payment method or cancel it." },
+      { status: 409 },
+    );
+  }
+  const trialDays = history.hadAny ? 0 : trialPeriodDays();
   const admin = createAdminClient();
   if (!admin) return Response.json({ error: "Checkout is not available yet." }, { status: 503 });
   try {
     return await openReservedCheckout(admin, stripe, user.id, plan, {
       mode: "subscription",
+      // The Stripe account is shared, so its own business name is not one buyers know.
+      branding_settings: { display_name: "PersonAudit" },
       // Fixed lifetime also bounds recovery after an ambiguous create response.
       expires_at: Math.floor(Date.now() / 1000) + 24 * 60 * 60 - 60,
       ...(profile.stripe_customer_id ? { customer: profile.stripe_customer_id } : { customer_email: user.email }),
@@ -173,7 +237,8 @@ export async function startPlanCheckout(plan: PlanKey): Promise<Response> {
       success_url: `${origin}/settings?checkout=success`,
       cancel_url: `${origin}${PLANS[plan].cancelPath}?checkout=cancelled`,
     });
-  } catch {
+  } catch (error) {
+    Sentry.captureException(error, { tags: { route: "checkout", stage: "open-session" } });
     return Response.json({ error: "Could not open checkout. Please try again shortly." }, { status: 503 });
   }
 

@@ -7,9 +7,11 @@ import { defineRailway, github, preserve, project, service } from "railway/iac";
 // Variables stay on Railway (preserve()); see worker/README.md for the list.
 export const partial = "multipersonas-worker";
 
+// checkSuites: true makes Railway wait for the commit's GitHub checks (including the
+// Worker image uid-isolation test) before deploying main, instead of deploying on push.
 export default defineRailway(() => {
   const multipersonasWorker = service("multipersonas-worker", {
-    source: github("forbiddenlink/multipersonas", { checkSuites: false }),
+    source: github("forbiddenlink/multipersonas", { checkSuites: true }),
     build: {
       builder: "DOCKERFILE",
       dockerfilePath: "worker/Dockerfile",
@@ -28,6 +30,10 @@ export default defineRailway(() => {
       ANTHROPIC_API_KEY: preserve(),
       AUDIT_BROWSER_PROXY: preserve(),
       AUDIT_REQUIRE_EGRESS_PROXY: preserve(),
+      CRON_SECRET: preserve(),
+      GRADE_NOTIFY_URL: preserve(),
+      GRADE_PERSONA_DAILY_CAP: preserve(),
+      GRADE_PERSONA_ENABLED: preserve(),
       SENTRY_DSN: preserve(),
       SUPABASE_SERVICE_ROLE_KEY: preserve(),
       SUPABASE_URL: preserve(),

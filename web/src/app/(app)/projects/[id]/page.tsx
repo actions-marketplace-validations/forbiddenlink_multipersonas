@@ -1,4 +1,5 @@
 import { parseTaskDefinition } from "@engine/tasks/definition";
+import { TaskTemplates } from "@/components/task-templates";
 import { TaskEvidencePanel } from "@/components/task-evidence";
 import { taskComparison, TASK_INPUT_ERROR, TASK_ORIGIN_ERROR } from "@/lib/tasks";
 import type { Metadata } from "next";
@@ -34,6 +35,10 @@ import type { GradeReport } from "@engine/grader/score";
 export const metadata: Metadata = {
   title: "Project",
 };
+
+function formatScheduleTime(timestamp: string): string {
+  return new Date(timestamp).toLocaleString("en-US", { timeZone: "UTC", timeZoneName: "short" });
+}
 
 export default async function ProjectDetailPage({
   params,
@@ -110,7 +115,15 @@ export default async function ProjectDetailPage({
   const schedule = canRunPersonas ? await getProjectSchedule(supabase, project.id) : null;
   // The free grade is the hosted scan every plan can run. Show the owner's grades of this
   // site here so a Free project is not a dead end that sends results somewhere else.
-  const siteGrades = user ? gradesForSite(await listGraderScansForUser(user.id), project.url) : [];
+  let siteGrades: Awaited<ReturnType<typeof listGraderScansForUser>> = [];
+  let gradesUnavailable = false;
+  if (user) {
+    try {
+      siteGrades = gradesForSite(await listGraderScansForUser(user.id), project.url);
+    } catch {
+      gradesUnavailable = true;
+    }
+  }
   // Free accounts see the top fixes from the latest finished grade of this site. A read
   // failure only drops the list: the grades table above still links every result.
   const latestFinishedGrade = siteGrades.find((g) => g.status === "completed") ?? null;
@@ -163,7 +176,7 @@ export default async function ProjectDetailPage({
       <BoxDivider label={canRunPersonas ? "new scan for this project" : "free grade"} className="my-5" />
 
       {canRunPersonas ? (
-        <AuditForm key={`${user?.id}:${JSON.stringify(savedTask)}`} userId={user?.id} projectId={project.id} defaultUrl={project.url} submitLabel={savedTask ? "Test saved task" : "Run audit"} />
+        <AuditForm key={`${user?.id}:${JSON.stringify(savedTask)}`} userId={user?.id} projectId={project.id} defaultUrl={project.url} taskGoal={savedTask?.goal ?? null} submitLabel={savedTask ? "Test saved task" : "Run audit"} />
       ) : (
         <div>
           <p className="text-sm text-muted-foreground">
@@ -180,6 +193,9 @@ export default async function ProjectDetailPage({
         </div>
       )}
 
+      {gradesUnavailable ? (
+        <p className="mt-6 text-sm text-muted-foreground">Saved grades of this site could not be loaded.</p>
+      ) : null}
       {siteGrades.length > 0 ? (
         <section aria-labelledby="site-grades-heading" className="mt-6">
           <h2 id="site-grades-heading" className="label-mono mb-3">
@@ -297,8 +313,9 @@ export default async function ProjectDetailPage({
         </div>
         {canRunPersonas ? (
         <div className="min-w-0">
-      <BoxDivider label="task to test" className="my-5" />
+      <BoxDivider id="task-to-test" label="task to test" className="my-5 scroll-mt-6" />
       <form action={saveTask} className="sheet space-y-3 p-4">
+        <TaskTemplates />
         <div className="space-y-1.5">
           <Label htmlFor="task-goal">What should a visitor accomplish?</Label>
           <textarea id="task-goal" name="goal" defaultValue={savedTask?.goal ?? ""} minLength={10} maxLength={1000}
@@ -374,10 +391,12 @@ export default async function ProjectDetailPage({
           </label>
           <div className="grid gap-2 text-xs text-muted-foreground sm:grid-cols-2">
             <p>
-              Next run: {schedule ? new Date(schedule.next_run_at).toLocaleString() : "after save"}
+              {schedule?.enabled === false ? "Schedule paused" : (
+                <>Next run: {schedule ? formatScheduleTime(schedule.next_run_at) : "after save"}</>
+              )}
             </p>
             <p>
-              Last run: {schedule?.last_run_at ? new Date(schedule.last_run_at).toLocaleString() : "not yet"}
+              Last run: {schedule?.last_run_at ? formatScheduleTime(schedule.last_run_at) : "not yet"}
             </p>
           </div>
           {!scheduleRunnerConfigured ? (

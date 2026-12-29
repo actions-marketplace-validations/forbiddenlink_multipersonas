@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
+import { ThemeToggle } from "@/components/theme-toggle";
 
 const LINK =
   "rounded-sm px-2.5 py-2 text-sm text-foreground transition-colors duration-150 hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)]";
@@ -71,7 +72,7 @@ export function MobileNav({
       </summary>
       <nav
         aria-label="Mobile"
-        className="sheet absolute right-0 top-[calc(100%+0.5rem)] z-50 flex w-56 flex-col p-2"
+        className="sheet absolute right-0 top-[calc(100%+0.5rem)] z-50 flex w-56 max-w-[calc(100vw-1.5rem)] flex-col p-2"
       >
         {items.map((l) => (
           <Link key={l.href} href={l.href} onClick={close} className={`${LINK} py-2.5`}>
@@ -83,6 +84,10 @@ export function MobileNav({
             Sign in
           </Link>
         ) : null}
+        <div className="mt-1 flex items-center justify-between border-t border-border px-2.5 pt-2 text-sm sm:hidden">
+          <span className="text-muted-foreground">Theme</span>
+          <ThemeToggle />
+        </div>
       </nav>
     </details>
   );

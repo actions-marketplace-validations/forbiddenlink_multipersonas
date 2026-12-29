@@ -60,6 +60,13 @@ export interface GradeRuleHit {
   targets?: string[];
 }
 
+export interface GradeManualCheck {
+  id: string;
+  help: string;
+  nodes: number;
+  example?: string;
+}
+
 export interface PageAxe {
   url: string;
   /** Count of violating NODES per impact (a rule can flag many nodes). */
@@ -75,6 +82,7 @@ export interface PageAxe {
    * Absent on pages scanned before this field.
    */
   incompleteNodes?: number;
+  manualChecks?: GradeManualCheck[];
 }
 
 export interface GradeReport {
@@ -82,7 +90,7 @@ export interface GradeReport {
   score: number; // 0-100, rounded
   pagesScanned: number;
   /** Absent on older reports; counts discovered URLs outside the evaluated scope. */
-  coverage?: { pageLimit: number; skippedPages: number };
+  coverage?: { pageLimit: number; skippedPages: number; failedPages?: number; beyondLimit?: number };
   totalViolations: number;
   byImpact: Record<Impact, number>;
   wcagAAViolations: number;
@@ -100,7 +108,18 @@ export interface GradeReport {
    * Absent on reports stored before the cap, and when nothing capped the letter.
    */
   cappedBy?: { impact: Impact; maxGrade: GradeReport["grade"] };
-  perPage: { url: string; score: number; violations: number; wcagViolations?: number }[];
+  /**
+   * Set (never stored) when a report saved before the severity cap is read back and its
+   * stored letter was lowered by the cap. The stored score is shown unchanged.
+   */
+  cappedOnRead?: true;
+  perPage: {
+    url: string;
+    score: number;
+    violations: number;
+    wcagViolations?: number;
+    manualChecks?: GradeManualCheck[];
+  }[];
   /** Aggregated rule hits, most nodes first. Empty on older stored reports. */
   rules: GradeRuleHit[];
 }
@@ -196,6 +215,7 @@ export function computeGrade(pages: PageAxe[]): GradeReport {
     score: pageScore(p),
     violations: IMPACTS.reduce((s, i) => s + p.violationsByImpact[i], 0),
     wcagViolations: p.wcagAAViolations,
+    ...(p.manualChecks?.length ? { manualChecks: p.manualChecks } : {}),
   }));
 
   const score = Math.round(
@@ -276,4 +296,41 @@ export function computeGrade(pages: PageAxe[]): GradeReport {
     perPage,
     rules,
   };
+}
+
+/**
+ * Apply today's severity cap to a stored report. Reports saved before the cap existed
+ * still carry the letter the average alone earned, so a public permalink showed an A
+ * beside three critical failures (W3C "bad" demo, graded 2026-10-06) while the same page
+ * explained that a critical failure holds the letter at C. The aggregated rules carry
+ * impact and WCAG tags, which is all the cap reads; the stored score is left as is.
+ *
+ * The earliest reports have no rule list (or an empty one), only aggregate counts. There an
+ * impact counts as a WCAG failure only when the counts prove it: more violations at that
+ * impact than there are non-WCAG violations in total (#275). Anything weaker is left alone.
+ */
+export function withCurrentSeverityCap<
+  T extends Pick<GradeReport, "grade" | "cappedBy"> & {
+    rules?: GradeReport["rules"];
+    totalViolations?: number;
+    wcagAAViolations?: number;
+    byImpact?: Partial<Record<Impact, number>>;
+  },
+>(report: T): T & { cappedOnRead?: true } {
+  if (report.cappedBy || !LETTERS.includes(report.grade)) return report;
+  const present = new Set<Impact>();
+  if (Array.isArray(report.rules) && report.rules.length > 0) {
+    for (const r of report.rules) if (r.wcagAA && r.nodes > 0) present.add(r.impact);
+  } else {
+    const { totalViolations: total, wcagAAViolations: wcag, byImpact } = report;
+    if (typeof total !== "number" || typeof wcag !== "number" || !byImpact || wcag <= 0) return report;
+    const nonWcag = Math.max(0, total - wcag);
+    for (const impact of IMPACTS) {
+      const n = byImpact[impact];
+      if (typeof n === "number" && n > nonWcag) present.add(impact);
+    }
+  }
+  const cap = SEVERITY_CAPS.find((c) => present.has(c.impact));
+  if (!cap || LETTERS.indexOf(report.grade) >= LETTERS.indexOf(cap.maxGrade)) return report;
+  return { ...report, grade: cap.maxGrade, cappedBy: cap, cappedOnRead: true };
 }

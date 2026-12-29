@@ -1,5 +1,7 @@
 import { createAdminClient } from "@/lib/supabase/admin";
 import type { Json } from "@/lib/supabase/types";
+import { isUuid } from "@/lib/uuid";
+import { withCurrentSeverityCap, type GradeReport } from "@engine/grader/score";
 
 export type ClaimedGrade = {
   token: string;
@@ -9,9 +11,22 @@ export type ClaimedGrade = {
   created_at: string;
 };
 
+/**
+ * A stored report as it should read today. Reports saved before the severity cap kept the
+ * letter the average alone earned; every read path (page, badge, share image, history)
+ * goes through here so none of them can show that stale letter.
+ */
+export function currentGradeReport(report: Json | null): Json | null {
+  if (!report || typeof report !== "object" || Array.isArray(report)) return report;
+  const stored = report as unknown as GradeReport;
+  if (typeof stored.grade !== "string") return report;
+  return withCurrentSeverityCap(stored) as unknown as Json;
+}
+
 export function gradeLetterFromReport(report: Json | null): string | null {
-  if (!report || typeof report !== "object" || Array.isArray(report)) return null;
-  const letter = (report as { grade?: unknown }).grade;
+  const current = currentGradeReport(report);
+  if (!current || typeof current !== "object" || Array.isArray(current)) return null;
+  const letter = (current as { grade?: unknown }).grade;
   return typeof letter === "string" ? letter : null;
 }
 
@@ -30,10 +45,8 @@ export function gradeStatusFromJob({
 // anon key), so reads go through the service-role client scoped to the exact token — the
 // same capability-URL pattern as the audit_jobs poll. The token is an unguessable UUID;
 // possession of it is the authorization. Returns null when the service key is unset.
-const TOKEN_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
 export function isGradeToken(token: unknown): token is string {
-  return typeof token === "string" && TOKEN_RE.test(token);
+  return isUuid(token);
 }
 
 export async function getGraderScan(token: string) {
@@ -51,21 +64,25 @@ export async function getGraderScan(token: string) {
 
   let jobStatus: string | null = null;
   let jobError: string | null = null;
+  let completedAt: string | null = null;
   if (data.job_id) {
     const { data: job, error: jobReadError } = await admin
       .from("audit_jobs")
-      .select("status,error")
+      .select("status,error,completed_at")
       .eq("id", data.job_id)
       .maybeSingle();
     if (jobReadError) throw new Error("Could not load scan status.");
     jobStatus = job?.status ?? null;
     jobError = job?.error ?? null;
+    completedAt = job?.status === "completed" ? job.completed_at ?? null : null;
   }
 
   return {
     ...data,
+    report: currentGradeReport(data.report),
     status: gradeStatusFromJob({ scanStatus: data.status, jobStatus }),
     error: data.error ?? jobError,
+    completedAt,
   };
 }
 

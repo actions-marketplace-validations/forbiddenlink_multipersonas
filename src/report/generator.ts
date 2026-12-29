@@ -1,6 +1,6 @@
 import type { Finding, AgentResult, ScanCoverage } from "../agent/engine.js";
 import type { BrokenLink } from "../crawler/crawl.js";
-import { runErroredBeforeStart } from "../agent/run-errored.js";
+import { runErrored } from "../agent/run-errored.js";
 import { SEVERITIES, severityRank as domainSeverityRank } from "../domain/vocab.js";
 import type { Persona } from "../personas/types.js";
 import type { Suppression, SuppressionOutcome } from "../crawler/suppressions.js";
@@ -80,6 +80,13 @@ function shortPath(url: string): string {
   }
 }
 
+// Table cell values (selectors, URLs) come from the scanned site, so a hostile page
+// could break out of a markdown table or inject markdown. Flatten each cell.
+function cell(s: string, max = 200): string {
+  // Escape backslashes first, so a value ending in `\` cannot cancel the `\|` that follows.
+  return s.replace(/\\/g, "\\\\").replace(/[\r\n]+/g, " ").replace(/`/g, "'").replace(/\|/g, "\\|").slice(0, max);
+}
+
 /**
  * One entry per axe rule, listing the elements it matched.
  *
@@ -129,6 +136,8 @@ export function groupAxeByRule(findings: Finding[]): AxeRuleGroup[] {
 }
 
 const MAX_ELEMENTS_SHOWN = 5;
+/** axe-scan stores only "See <url> for remediation guidance."; that is a link, not a fix. */
+const AXE_URL_SENTENCE = /^See (\S+) for remediation guidance\.?$/;
 
 function renderAxeSection(axeFindings: Finding[], coverage?: ScanCoverage, personaReport = false): string {
   const lines: string[] = [];
@@ -164,7 +173,8 @@ function renderAxeSection(axeFindings: Finding[], coverage?: ScanCoverage, perso
     lines.push(`${severityEmoji(g.severity)} **[${String(g.severity).toUpperCase()}]** ${g.title}`);
     lines.push(`> Rule: \`${g.ruleId}\` · ${g.elements.length} element${g.elements.length === 1 ? "" : "s"}`);
     lines.push(`> ${g.description}`);
-    lines.push(`> **Fix:** ${g.recommendation}`);
+    const urlOnly = AXE_URL_SENTENCE.exec(g.recommendation);
+    lines.push(urlOnly ? `> **Learn more:** ${urlOnly[1]}` : `> **Fix:** ${g.recommendation}`);
 
     for (const el of g.elements.slice(0, MAX_ELEMENTS_SHOWN)) {
       lines.push(`> - \`${el.target ?? "?"}\``);
@@ -253,7 +263,7 @@ export function generateMarkdownReport(
   };
   const hasTaskEvidence = reports.some((report) => report.agentResult.taskEvidence);
   const achieved = reports.filter((r) => r.agentResult.goalCompleted).length;
-  const erroredCount = reports.filter((r) => runErroredBeforeStart(r.agentResult)).length;
+  const erroredCount = reports.filter((r) => runErrored(r.agentResult)).length;
   const uxFindings = reports.flatMap((r) => deduplicateFindings(r.agentResult.findings));
   const axeGroups = groupAxeByRule(axeFindings);
 
@@ -296,7 +306,7 @@ export function generateMarkdownReport(
   for (const r of reports) {
     const n = deduplicateFindings(r.agentResult.findings).length;
     lines.push(
-      `| ${r.persona.name} (${r.persona.id}) | ${r.agentResult.goalCompleted ? "✅" : runErroredBeforeStart(r.agentResult) ? "errored" : "❌"} | ${r.agentResult.totalSteps} | ${r.agentResult.pagesVisited.length} | ${n} |`,
+      `| ${r.persona.name} (${r.persona.id}) | ${r.agentResult.goalCompleted ? "✅" : runErrored(r.agentResult) ? "errored" : "❌"} | ${r.agentResult.totalSteps} | ${r.agentResult.pagesVisited.length} | ${n} |`,
     );
   }
   lines.push("");
@@ -358,6 +368,7 @@ export function generateScanReport(
   skipped: string[] = [],
   suppressions?: SuppressionOutcome,
   brokenLinks: BrokenLink[] = [],
+  needsReview: Finding[] = [],
 ): string {
   const groups = groupAxeByRule(axeFindings);
   const lines: string[] = [];
@@ -388,7 +399,19 @@ export function generateScanReport(
     lines.push("");
     lines.push("| Link | Status | Linked from |");
     lines.push("|---|:---:|---|");
-    for (const b of brokenLinks) lines.push(`| \`${shortPath(b.url)}\` | ${b.status} | \`${shortPath(b.foundOn)}\` |`);
+    for (const b of brokenLinks) lines.push(`| \`${cell(shortPath(b.url))}\` | ${b.status} | \`${cell(shortPath(b.foundOn))}\` |`);
+    lines.push("");
+  }
+  if (needsReview.length > 0) {
+    lines.push(`## Needs review (${needsReview.length})`);
+    lines.push("");
+    lines.push("axe could not decide these on its own, so a person has to check them. They are not counted as accessibility defects and do not affect the gate.");
+    lines.push("");
+    lines.push("| Rule | Element | Seen on |");
+    lines.push("|---|---|---|");
+    for (const f of needsReview) {
+      lines.push(`| \`${cell(f.ruleId ?? f.title)}\`: ${cell(f.title)} | \`${cell(f.target ?? "")}\` | ${(f.seenOn ?? [f.pageUrl]).map((u) => `\`${cell(shortPath(u))}\``).join(", ")} |`);
+    }
     lines.push("");
   }
   if (suppressions) lines.push(...renderSuppressions(suppressions));

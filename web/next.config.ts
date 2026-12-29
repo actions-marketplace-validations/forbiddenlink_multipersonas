@@ -1,6 +1,6 @@
 import type { NextConfig } from "next";
 import path from "path";
-import { withSentryConfig } from "@sentry/nextjs";
+import { withSentryConfig } from "@sentry/nextjs/config";
 import { AUTH_REDIRECTS } from "./src/lib/auth-redirects";
 
 // Enforce the narrowest policy that supports the application's configured integrations.
@@ -69,6 +69,10 @@ const nextConfig: NextConfig = {
       // so the token cannot leak to any third party the page links or loads.
       {
         source: "/r/:token",
+        headers: sharedReportHeaders,
+      },
+      {
+        source: "/grade/:token",
         headers: sharedReportHeaders,
       },
     ];

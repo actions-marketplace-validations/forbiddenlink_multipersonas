@@ -1,6 +1,6 @@
 import type { TaskDefinition, TaskEvidence } from "../tasks/definition.js";
 import { verifyTaskText } from "../tasks/verify.js";
-import { generateText, tool, type ModelMessage } from "ai";
+import { generateText, tool, type ModelMessage, type SystemModelMessage } from "ai";
 import { anthropic } from "@ai-sdk/anthropic";
 import { type Browser, type Page } from "playwright";
 import { launchAuditBrowser } from "../security/browser.js";
@@ -38,6 +38,8 @@ import { formatKnownAxeForPage } from "./known-axe.js";
 import { parseAriaRef, ariaRefLocator } from "./aria-ref.js";
 import { neutralizeFenceTags, fenceUntrusted } from "../security/untrusted.js";
 import { guardedRoute, assertLandedUrlAllowed } from "../security/redirect-guard.js";
+import { withWalkSpan, withToolSpan, type ToolOutcome, type WalkRecorder } from "./telemetry.js";
+import { findRejection, repairLeakedField } from "./rejection.js";
 import {
   FINDING_CATEGORIES,
   SEVERITIES,
@@ -96,6 +98,31 @@ export interface GuardOptions {
    * controls (no readable text label). Neutral 0.5 is a no-op.
    */
   techLiteracy?: number;
+  /**
+   * Observer for each model call. Read-only telemetry for the eval harness
+   * (experiments/eval-walks); it cannot change the run. Unset in production.
+   */
+  onModelStep?: (info: ModelStepInfo) => void;
+  /**
+   * Observer for each tool call the engine rejected as malformed. Same contract
+   * as onModelStep: read-only, eval harness only, unset in production.
+   */
+  onRejectedCall?: (toolName: string, step: number) => void;
+}
+
+/** What the engine saw from one generateText call. See GuardOptions.onModelStep. */
+export interface ModelStepInfo {
+  step: number;
+  modelId: string;
+  finishReason: string | undefined;
+  toolCallNames: string[];
+  inputTokens: number | undefined;
+  outputTokens: number | undefined;
+  /** Prompt-cache tokens read and written (Anthropic). Undefined when the provider does not report them. */
+  cacheReadTokens?: number | undefined;
+  cacheWriteTokens?: number | undefined;
+  /** Provider warnings, e.g. "toolChoice 'required' is not supported ... Using 'auto' instead". */
+  warnings: string[];
 }
 
 // --- Types ---
@@ -139,6 +166,11 @@ export interface StepRecord {
    * the forced tool call. It is navigation narration, never a compliance verdict.
    */
   reasoning?: string;
+  /**
+   * window.scrollY after the action, rounded. Lets the stuck check tell a scroll that
+   * revealed new content from one that hit the bottom. Absent when it could not be read.
+   */
+  scrollY?: number;
 }
 
 export interface ScanCoverage {
@@ -201,6 +233,21 @@ export const HISTORY_WINDOW = 12;
  * A conversation must not begin with an assistant message (the model needs a
  * user turn to answer), so if the cut lands on one we drop it too.
  */
+/**
+ * The persona's system prompt, marked as an Anthropic cache breakpoint. Anthropic caches the prefix up to the breakpoint, which is the
+ * tool definitions plus the system prompt: about 3k tokens that every step of
+ * every walk with this persona re-sends unchanged. The sliding window after it
+ * changes each step, so it stays uncached. Cached reads cost a tenth of normal
+ * input; the first write costs 1.25x.
+ */
+export function cachedInstructions(systemPrompt: string): SystemModelMessage {
+  return {
+    role: "system",
+    content: systemPrompt,
+    providerOptions: { anthropic: { cacheControl: { type: "ephemeral" } } },
+  };
+}
+
 export function trimToWindow<T extends { role: string }>(
   messages: T[],
   window: number,
@@ -303,6 +350,13 @@ export const findingSchema = z.object({
   recommendation: z.string().min(1),
 });
 
+/**
+ * After this many malformed report_finding calls in a row, the next model call
+ * is not offered the tool. The rejection message alone does not stop a persona
+ * from resending the same broken call until its step budget runs out.
+ */
+export const MAX_CONSECUTIVE_REJECTED_FINDINGS = 2;
+
 /** Validates the model's own account of how its session ended. */
 export const finishSchema = z.object({
   outcome: z.enum(["achieved", "blocked"]),
@@ -402,6 +456,8 @@ const agentTools = {
     }),
   }),
   report_finding: tool({
+    // Makes every field present. It does not stop a field landing inside another: see repairLeakedField.
+    strict: true,
     description:
       "Report a UX or usability observation. Do not re-report axe violations listed under KNOWN AXE VIOLATIONS — those are already recorded.",
     inputSchema: z.object({
@@ -530,8 +586,9 @@ export async function executeAction(
       }
 
       if (guard.inputModality === "keyboard") {
-        const tabs = await reachByKeyboard(page, el);
-        if (tabs === null) return keyboardReachFailure(selector);
+        const reach = await reachByKeyboard(page, el);
+        if (reach.kind !== "reached") return keyboardReachFailure(selector, reach);
+        const tabs = reach.presses;
         const focusedName = await readAccessibleName(el);
         if (guard.blockDestructiveActions && isDestructiveAction(focusedName)) {
           return destructiveActionRefusal(focusedName);
@@ -563,8 +620,9 @@ export async function executeAction(
         return jargonMisreadMessage(accessible || selector);
       }
       if (guard.inputModality === "keyboard") {
-        const tabs = await reachByKeyboard(page, el);
-        if (tabs === null) return keyboardReachFailure(selector);
+        const reach = await reachByKeyboard(page, el);
+        if (reach.kind !== "reached") return keyboardReachFailure(selector, reach);
+        const tabs = reach.presses;
         await typeByKeyboard(page, el, input.text as string);
         return `Typed into "${selector}" using the keyboard after ${tabs} Tab presses`;
       }
@@ -603,8 +661,9 @@ export async function executeAction(
         return jargonMisreadMessage(accessible || selector);
       }
       if (guard.inputModality === "keyboard") {
-        const tabs = await reachByKeyboard(page, el);
-        if (tabs === null) return keyboardReachFailure(selector);
+        const reach = await reachByKeyboard(page, el);
+        if (reach.kind !== "reached") return keyboardReachFailure(selector, reach);
+        const tabs = reach.presses;
         const selected = await selectByKeyboard(page, el, option);
         return selected
           ? `Selected "${option}" in "${selector}" using the keyboard after ${tabs} Tab presses`
@@ -652,22 +711,18 @@ export async function executeAction(
       return `Session finished (${input.outcome as string}): ${input.summary as string}`;
     }
     case "misread": {
-      const parsed = misreadSchema.safeParse(input);
-      if (!parsed.success) {
-        return `Misread rejected. It was missing required fields (${parsed.error.issues
-          .map((i) => i.path.join("."))
-          .join(", ")}). Re-record it with every field filled in, or continue browsing.`;
+      const rejection = findRejection(misreadSchema, input);
+      if (rejection) {
+        return `Misread rejected: ${rejection.reason}. Re-record it with every field filled in, or continue browsing.`;
       }
-      return misreadRecordedMessage(parsed.data);
+      return misreadRecordedMessage(misreadSchema.parse(input));
     }
     case "wrong_click": {
-      const parsed = wrongClickSchema.safeParse(input);
-      if (!parsed.success) {
-        return `Wrong click rejected. It was missing required fields (${parsed.error.issues
-          .map((i) => i.path.join("."))
-          .join(", ")}). Re-record it with every field filled in, or continue browsing.`;
+      const rejection = findRejection(wrongClickSchema, input);
+      if (rejection) {
+        return `Wrong click rejected: ${rejection.reason}. Re-record it with every field filled in, or continue browsing.`;
       }
-      return wrongClickRecordedMessage(parsed.data);
+      return wrongClickRecordedMessage(wrongClickSchema.parse(input));
     }
     default:
       return `Unknown action: ${toolName}`;
@@ -703,25 +758,68 @@ async function getPageContext(page: Page): Promise<string> {
 
 // --- Stuck detection ---
 
-function isStuck(
-  steps: StepRecord[],
+/**
+ * Stuck = the same action repeated with nothing visibly changing: same action and
+ * target, same page, same scroll position. 2026-11-09: comparing only action and
+ * target ended Maria's myaqualog.com run after two "scroll down" steps that each
+ * revealed new content, because her low patience sets the threshold at 2.
+ */
+async function readScrollY(page: Page): Promise<number | undefined> {
+  try {
+    const y = await page.evaluate(() => Math.round(window.scrollY));
+    return typeof y === "number" ? y : undefined;
+  } catch {
+    return undefined; // closed page, navigation in flight, or a test double without evaluate
+  }
+}
+
+export function isStuck(
+  steps: Pick<StepRecord, "action" | "detail" | "pageUrl" | "scrollY">[],
   repeatThreshold: number = 3
 ): boolean {
   if (steps.length < repeatThreshold) return false;
   const recent = steps.slice(-repeatThreshold);
   const head = recent[0];
   if (!head) return false;
-  const first = `${head.action}:${head.detail}`;
-  return recent.every((s) => `${s.action}:${s.detail}` === first);
+  const key = (s: (typeof recent)[number]) => `${s.action}:${s.detail}@${s.pageUrl}#${s.scrollY ?? "?"}`;
+  const first = key(head);
+  return recent.every((s) => key(s) === first);
 }
 
 // --- Main agent loop ---
+
+/**
+ * Sort an executeAction result for the tool span. The strings are the engine's
+ * own refusal and rejection messages; telemetry.test.ts pins each one.
+ */
+export function classifyActionResult(result: string): ToolOutcome {
+  if (isConfirmPause(result)) return "paused";
+  if (
+    result === TASK_TEXT_REFUSAL ||
+    isUnlabeledRefusal(result) ||
+    result.includes("performs an irreversible action") ||
+    (result.startsWith("Navigation to ") && result.includes(" was refused")) ||
+    result.startsWith("Direct navigation is disabled")
+  ) return "refused";
+  if (result.startsWith("Unknown action:") || /^(Misread|Wrong click) rejected:/.test(result)) return "invalid";
+  return "ok";
+}
 
 export async function runPersonaAgent(
   url: string,
   persona: Persona,
   outputDir: string,
   guard: GuardOptions = {}
+): Promise<AgentResult> {
+  return withWalkSpan(persona, resolveModel(), (rec) => runWalk(url, persona, outputDir, guard, rec));
+}
+
+async function runWalk(
+  url: string,
+  persona: Persona,
+  outputDir: string,
+  guard: GuardOptions,
+  rec: WalkRecorder,
 ): Promise<AgentResult> {
   const screenshotDir = path.join(outputDir, "screenshots");
   fs.mkdirSync(screenshotDir, { recursive: true });
@@ -743,6 +841,7 @@ export async function runPersonaAgent(
   const stuckThreshold = giveUpThreshold(traits);
   const deadEndBudget = maxDeadEnds(traits);
   let deadEndStreak = 0;
+  let consecutiveRejectedFindings = 0;
 
   let browser: Browser | undefined;
   let activePage: Page | undefined;
@@ -895,9 +994,11 @@ export async function runPersonaAgent(
             "Gave up: repeated the same action without progress past this persona's patience.",
         });
         goalCompleted = false;
+        rec.end("gave_up");
         break;
       }
       if (stuck) {
+        rec.stuckNudge();
         userContent +=
           "\n\nYou seem stuck -- you've repeated the same action without progress. Try a different approach.";
       }
@@ -911,13 +1012,41 @@ export async function runPersonaAgent(
       // history — isStuck() already guards repetition from the full step log.
       const windowed = trimToWindow(messages, HISTORY_WINDOW);
 
+      const modelId = resolveModel();
+      const tools = persona.inputModality === "keyboard" ? keyboardTools : agentTools;
+      const withholdFindings = consecutiveRejectedFindings >= MAX_CONSECUTIVE_REJECTED_FINDINGS;
       const result = await generateText({
-        model: anthropic(resolveModel()),
-        system: persona.systemPrompt,
+        model: anthropic(modelId),
+        instructions: cachedInstructions(persona.systemPrompt),
         messages: windowed,
-        tools: persona.inputModality === "keyboard" ? keyboardTools : agentTools,
+        tools,
+        ...(withholdFindings
+          ? { activeTools: (Object.keys(tools) as (keyof typeof tools)[]).filter((name) => name !== "report_finding") }
+          : {}),
         maxOutputTokens: 1024,
         toolChoice: "required",
+        // Read only when a tracing subscriber exists (src/telemetry/sentry.ts).
+        // The prompt holds third-party page content, so it never leaves the process.
+        telemetry: { functionId: persona.id, recordInputs: false, recordOutputs: false },
+      });
+      rec.modelCall({
+        inputTokens: result.usage?.inputTokens,
+        outputTokens: result.usage?.outputTokens,
+        toolCalls: result.toolCalls?.length ?? 0,
+        cacheReadTokens: result.usage?.inputTokenDetails?.cacheReadTokens,
+        cacheWriteTokens: result.usage?.inputTokenDetails?.cacheWriteTokens,
+      });
+      guard.onModelStep?.({
+        step,
+        modelId,
+        finishReason: result.finishReason,
+        toolCallNames: (result.toolCalls ?? []).map((c) => c.toolName),
+        inputTokens: result.usage?.inputTokens,
+        outputTokens: result.usage?.outputTokens,
+        cacheReadTokens: result.usage?.inputTokenDetails?.cacheReadTokens,
+        cacheWriteTokens: result.usage?.inputTokenDetails?.cacheWriteTokens,
+        warnings: (result.warnings ?? []).map((w) =>
+          "details" in w && typeof w.details === "string" ? w.details : JSON.stringify(w)),
       });
 
       // The model's narration alongside its (forced) tool call: the persona's inner
@@ -936,7 +1065,10 @@ export async function runPersonaAgent(
       }
 
       const toolName = toolCall.toolName;
-      const input = (toolCall.input ?? {}) as Record<string, unknown>;
+      // Repaired before it enters the history, so the model never sees its own broken call.
+      const input = (toolName === "report_finding"
+        ? repairLeakedField(findingSchema, toolCall.input ?? {})
+        : toolCall.input ?? {}) as Record<string, unknown>;
 
       // Record assistant message with the tool call
       messages.push({
@@ -951,13 +1083,19 @@ export async function runPersonaAgent(
         ],
       });
 
+      if (toolName !== "report_finding") consecutiveRejectedFindings = 0;
+
       // Handle report_finding
       if (toolName === "report_finding") {
         // Validate rather than cast. The model does not always fill every field,
         // and an unchecked cast puts `undefined` into the report where it later
         // explodes — far from here, after all the expensive work is done.
-        const parsed = findingSchema.safeParse(input);
-        if (!parsed.success) {
+        const rejection = findRejection(findingSchema, input);
+        if (rejection) {
+          consecutiveRejectedFindings++;
+          const dropped = consecutiveRejectedFindings >= MAX_CONSECUTIVE_REJECTED_FINDINGS;
+          rec.rejectedCall(toolName, step, rejection);
+          guard.onRejectedCall?.(toolName, step);
           messages.push({
             role: "tool",
             content: [
@@ -967,16 +1105,15 @@ export async function runPersonaAgent(
                 toolName,
                 output: {
                   type: "text" as const,
-                  value: `Finding rejected — it was missing required fields (${parsed.error.issues
-                    .map((i) => i.path.join("."))
-                    .join(", ")}). Re-report it with every field filled in, or continue browsing.`,
+                  value: `Finding rejected: ${rejection.reason}. ${dropped ? "Do not report it again. Continue toward your goal, or finish." : "Re-report it with every field filled in, or continue browsing."}`,
                 },
               },
             ],
           });
           continue;
         }
-        const f = parsed.data;
+        consecutiveRejectedFindings = 0;
+        const f = findingSchema.parse(input);
         const screenshotPath = path.join(
           screenshotDir,
           `step-${String(step).padStart(3, "0")}.png`
@@ -988,6 +1125,8 @@ export async function runPersonaAgent(
           pageUrl: page.url(),
           screenshotPath,
         });
+        rec.recordedCall(toolName, step, input !== toolCall.input);
+        rec.event("finding_reported", { step, severity: f.severity, category: f.category });
 
         steps.push({
           step,
@@ -1023,6 +1162,16 @@ export async function runPersonaAgent(
         // "achieved" counts as not achieved.
         const finish = finishSchema.safeParse(input);
         goalCompleted = finish.success && finish.data.outcome === "achieved";
+        rec.end("finished");
+        // The walk still ends, but a finish we could not read is not a clean call.
+        const rejection = findRejection(finishSchema, input);
+        if (rejection) {
+          rec.rejectedCall(toolName, step, rejection);
+          guard.onRejectedCall?.(toolName, step);
+        } else {
+          rec.recordedCall(toolName, step);
+        }
+        rec.event("finish", { step, achieved: goalCompleted });
 
         const screenshotPath = path.join(
           screenshotDir,
@@ -1051,7 +1200,18 @@ export async function runPersonaAgent(
       );
 
       try {
-        actionResult = await executeAction(page, toolName, input, scope);
+        actionResult = await withToolSpan(
+          persona.id, toolName, step,
+          () => executeAction(page, toolName, input, scope),
+          classifyActionResult,
+          toolName === "misread" ? findRejection(misreadSchema, input)
+            : toolName === "wrong_click" ? findRejection(wrongClickSchema, input)
+              : undefined,
+        );
+        if (classifyActionResult(actionResult) === "invalid") {
+          rec.rejectedAction();
+          guard.onRejectedCall?.(toolName, step);
+        }
         const skipped =
           actionResult === TASK_TEXT_REFUSAL ||
           isConfirmPause(actionResult) ||
@@ -1118,6 +1278,7 @@ export async function runPersonaAgent(
                       ? `${String(input.selector)} (meant ${String(input.intended)})`
                       : (JSON.stringify(input) ?? toolName);
 
+      const scrollY = await readScrollY(page);
       steps.push({
         step,
         action: paused ? "confirm" : toolName,
@@ -1126,6 +1287,7 @@ export async function runPersonaAgent(
         screenshotPath,
         timestamp: Date.now(),
         reasoning,
+        ...(scrollY === undefined ? {} : { scrollY }),
       });
 
       // Feed the result back as a tool result message
@@ -1141,6 +1303,8 @@ export async function runPersonaAgent(
         ],
       });
     }
+    // First call wins: a finish or give-up above already recorded its reason.
+    rec.end("max_steps");
     if (guard.task) {
       taskEvidence = await verifyTaskText(page, guard.task, null, initialTaskTextStatus);
       goalCompleted = taskEvidence.status === "observed";

@@ -8,6 +8,7 @@ import { buildConformance, type ConformanceSummary } from "./conformance";
 import { WCAG22_AA_CATALOG } from "./wcag-catalog";
 import { SEVERITIES, severityRank as domainSeverityRank, type Severity } from "@engine/domain/vocab";
 import { getExactPlan, planAllowsReportBranding } from "@/lib/entitlements";
+import { isUuid } from "@/lib/uuid";
 
 export type { Severity };
 
@@ -57,6 +58,8 @@ export interface PersonaImpact {
   personaId: string;
   goalCompleted: boolean;
   steps: number;
+  /** Page of the persona's last recorded step: where it stopped, or where it finished. */
+  lastPageUrl: string | null;
   verdictStates: number;
   blockedVerdictStates: number;
 }
@@ -263,10 +266,12 @@ function buildPersonaImpact(rows: JourneyRow[], findings: FindingRow[]): Persona
         .map((row) => row.page_url)
         .filter((url): url is string => typeof url === "string" && verdictUrls.has(url)),
     );
+    const last = list.reduce<JourneyRow | undefined>((latest, row) => (!latest || row.step > latest.step ? row : latest), undefined);
     return {
       personaId,
       goalCompleted,
       steps: new Set(list.map((row) => row.step)).size,
+      lastPageUrl: last?.page_url ?? null,
       verdictStates: states.size,
       blockedVerdictStates: goalCompleted ? 0 : states.size,
     };
@@ -409,6 +414,9 @@ export async function loadReportRows<T>(
  * Optionally joins project name + the caller's agency_name for white-label headers.
  */
 export async function buildReport(supabase: SB, id: string): Promise<ReportData | null> {
+  // A malformed id can never match a run; Postgres would throw on the uuid cast and the
+  // report page would 500 instead of 404.
+  if (!isUuid(id)) return null;
   // The run+findings chain and the caller's user+profile chain don't depend on each
   // other — run concurrently instead of four sequential round-trips.
   const [runAndFindings, agencyName] = await Promise.all([

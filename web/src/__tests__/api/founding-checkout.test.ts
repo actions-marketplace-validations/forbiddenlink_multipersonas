@@ -2,11 +2,15 @@ import { createClient } from "@supabase/supabase-js";
 import type { Database } from "@/lib/supabase/types";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { getUser, createSession, retrieveSession, retrieveSubscription, listSubscriptions, readProfile, getAdmin } = vi.hoisted(() => ({
+const { captureException, captureMessage } = vi.hoisted(() => ({ captureException: vi.fn(), captureMessage: vi.fn() }));
+vi.mock("@sentry/nextjs", () => ({ captureException, captureMessage }));
+
+const { getUser, createSession, retrieveSession, listSessions, retrieveSubscription, listSubscriptions, readProfile, getAdmin } = vi.hoisted(() => ({
   getUser: vi.fn(),
   listSubscriptions: vi.fn(),
   createSession: vi.fn(),
   retrieveSession: vi.fn(),
+  listSessions: vi.fn(),
   retrieveSubscription: vi.fn(),
   getAdmin: vi.fn(),
   readProfile: vi.fn(),
@@ -20,7 +24,7 @@ vi.mock("@/lib/supabase/admin", () => ({ createAdminClient: getAdmin }));
 
 vi.mock("stripe", () => ({
   default: class Stripe {
-    checkout = { sessions: { create: createSession, retrieve: retrieveSession } };
+    checkout = { sessions: { create: createSession, retrieve: retrieveSession, list: listSessions } };
     subscriptions = { retrieve: retrieveSubscription, list: listSubscriptions };
   },
 }));
@@ -47,7 +51,9 @@ function syntheticAdmin() {
         return reply(reservation, 201);
       }
       const matches = reservation && [...url.searchParams].every(([key, value]) =>
-        key === "select" || value === `eq.${reservation?.[key as keyof Attempt]}`);
+        key === "select" || value === `eq.${reservation?.[key as keyof Attempt]}` ||
+        (value === "is.null" && reservation?.[key as keyof Attempt] === null));
+      if (!matches && method === "DELETE") return reply([]);
       if (!matches) return reply({ code: "PGRST116", message: "no row" }, 406);
       if (method === "PATCH") {
         if (saveError) return reply({ message: "save unavailable" }, 500);
@@ -61,6 +67,21 @@ function syntheticAdmin() {
       return reply(reservation);
     } },
   });
+}
+
+type ListedSession = { id: string; status: string; url: string | null; subscription: string | null; metadata: Record<string, string> };
+
+/** Stripe's list result is read by async iteration, which pages automatically. */
+async function* stripeSessions(sessions: Iterable<ListedSession>): AsyncGenerator<ListedSession> {
+  yield* sessions;
+}
+
+function listedSession(attemptId: string, status = "open"): ListedSession {
+  return {
+    id: "cs_synthetic", status, url: "https://checkout.stripe.com/c/pay/test",
+    subscription: status === "complete" ? "sub_synthetic" : null,
+    metadata: { supabase_user_id: "user-1", personaudit_checkout_attempt: attemptId },
+  };
 }
 
 describe("POST /api/checkout/founding", () => {
@@ -94,6 +115,8 @@ describe("POST /api/checkout/founding", () => {
     }));
     retrieveSubscription.mockImplementation(async () => ({ status: subscriptionStatus }));
     readProfile.mockResolvedValue({ data: { plan: "free", stripe_customer_id: null }, error: null });
+    listSubscriptions.mockResolvedValue({ data: [] });
+    listSessions.mockImplementation(() => stripeSessions([]));
     ({ POST } = await import("@/app/api/checkout/founding/route"));
   });
 
@@ -116,6 +139,7 @@ describe("POST /api/checkout/founding", () => {
     expect(await response.json()).toEqual({ url: "https://checkout.stripe.com/c/pay/test" });
     expect(createSession).toHaveBeenCalledWith(expect.objectContaining({
       mode: "subscription",
+      branding_settings: { display_name: "PersonAudit" },
       customer_email: "buyer@example.com",
       metadata: expect.objectContaining({ personaudit_plan: "founding", supabase_user_id: "user-1" }),
       line_items: [{ price: "price_test", quantity: 1 }],
@@ -169,12 +193,86 @@ describe("POST /api/checkout/founding", () => {
     expect(createSession.mock.calls[0]).toEqual(createSession.mock.calls[1]);
   });
 
-  it("does not recreate an ambiguous session after the safe retry window", async () => {
-    createSession.mockRejectedValueOnce(new Error("response lost"));
-    await POST(new Request("https://personaudit.com/api/checkout/founding"));
-    reservation!.created_at = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-    expect((await POST(new Request("https://personaudit.com/api/checkout/founding"))).status).toBe(503);
-    expect(createSession).toHaveBeenCalledTimes(1);
+  describe("a reservation whose Stripe outcome is unknown past the safe retry window", () => {
+    const open = (): Promise<Response> => POST(new Request("https://personaudit.com/api/checkout/founding"));
+    let staleId: string;
+
+    beforeEach(async () => {
+      createSession.mockRejectedValueOnce(new Error("response lost"));
+      await open();
+      staleId = reservation!.id;
+      reservation!.created_at = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    });
+
+    it("opens a new checkout when Stripe has no session for it", async () => {
+      listSessions.mockImplementation(() => stripeSessions([listedSession("another-attempt", "complete")]));
+      expect((await open()).status).toBe(200);
+      expect(reservation?.id).not.toBe(staleId);
+      expect(createSession).toHaveBeenCalledTimes(2);
+      expect(createSession.mock.calls[1]?.[1]).not.toEqual(createSession.mock.calls[0]?.[1]);
+      const created = Math.floor(Date.now() / 1000) - 24 * 60 * 60;
+      const range = listSessions.mock.calls[0]?.[0].created as { gte: number; lte: number };
+      expect(range.gte).toBeLessThan(created);
+      expect(range.lte).toBeGreaterThanOrEqual(created + 23 * 60 * 60);
+    });
+
+    it("resumes the lost session instead of creating a second one", async () => {
+      listSessions.mockImplementation(() => stripeSessions([listedSession(staleId)]));
+      expect((await open()).status).toBe(200);
+      expect(reservation).toMatchObject({ id: staleId, session_id: "cs_synthetic" });
+      expect(createSession).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not sell a second subscription when the lost session was paid", async () => {
+      listSessions.mockImplementation(() => stripeSessions([listedSession(staleId, "complete")]));
+      checkoutStatus = "complete";
+      expect((await open()).status).toBe(409);
+      expect(reservation?.session_id).toBe("cs_synthetic");
+      expect(createSession).toHaveBeenCalledTimes(1);
+    });
+
+    it("opens a new checkout when the lost session expired", async () => {
+      listSessions.mockImplementation(() => stripeSessions([listedSession(staleId, "expired")]));
+      checkoutStatus = "expired";
+      expect((await open()).status).toBe(200);
+      expect(reservation?.id).not.toBe(staleId);
+      expect(createSession).toHaveBeenCalledTimes(2);
+    });
+
+    it("does not block a different plan", async () => {
+      vi.stubEnv("STRIPE_SOLO_PRICE_ID", "price_solo");
+      const { POST: solo } = await import("@/app/api/checkout/solo/route");
+      expect((await solo()).status).toBe(200);
+      expect(reservation?.plan).toBe("solo");
+    });
+
+    it("keeps the reservation when Stripe cannot be read", async () => {
+      listSessions.mockImplementation(() => { throw new Error("private stripe detail"); });
+      const response = await open();
+      expect(response.status).toBe(503);
+      expect(await response.text()).not.toContain("private stripe detail");
+      expect(reservation?.id).toBe(staleId);
+      expect(createSession).toHaveBeenCalledTimes(1);
+    });
+
+    it("asks for billing support when there are too many sessions to rule one out", async () => {
+      listSessions.mockImplementation(() => stripeSessions(Array.from({ length: 1001 }, () => listedSession("another-attempt"))));
+      expect((await open()).status).toBe(503);
+      expect(reservation?.id).toBe(staleId);
+      expect(createSession).toHaveBeenCalledTimes(1);
+      expect(captureMessage).toHaveBeenCalled();
+    });
+
+    it("keeps a reservation that the Stripe webhook links during the lookup", async () => {
+      listSessions.mockImplementation(async function* () {
+        reservation!.session_id = "cs_synthetic";
+        yield* [];
+      });
+      checkoutStatus = "complete";
+      expect((await open()).status).toBe(409);
+      expect(reservation?.id).toBe(staleId);
+      expect(createSession).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("replaces a session only when Stripe confirms it expired", async () => {
@@ -271,12 +369,48 @@ describe("POST /api/checkout/founding", () => {
     expect(createSession.mock.calls[0]?.[0].subscription_data).not.toHaveProperty("trial_period_days");
   });
 
-  it("withholds the trial when Stripe history cannot be read", async () => {
-    vi.stubEnv("STRIPE_TRIAL_DAYS", "14");
+  it.each(["past_due", "unpaid", "incomplete", "paused", "active", "trialing"])(
+    "refuses a new checkout while a %s subscription still exists on the customer",
+    async (status) => {
+      readProfile.mockResolvedValue({ data: { plan: "free", stripe_customer_id: "cus_synthetic" }, error: null });
+      listSubscriptions.mockResolvedValue({ data: [{ id: "sub_old", status }] });
+      const response = await POST(new Request("https://personaudit.com/api/checkout/founding", { method: "POST" }));
+      expect(response.status).toBe(409);
+      expect(((await response.json()) as { error: string }).error).toMatch(/Manage billing/);
+      expect(createSession).not.toHaveBeenCalled();
+      expect(reservation).toBeNull();
+    },
+  );
+
+  it("refuses when a live subscription sits behind canceled ones", async () => {
     readProfile.mockResolvedValue({ data: { plan: "free", stripe_customer_id: "cus_synthetic" }, error: null });
-    listSubscriptions.mockRejectedValue(new Error("stripe down"));
+    listSubscriptions.mockResolvedValue({ data: [{ id: "sub_new", status: "past_due" }, { id: "sub_old", status: "canceled" }] });
+    expect((await POST(new Request("https://personaudit.com/api/checkout/founding"))).status).toBe(409);
+    expect(createSession).not.toHaveBeenCalled();
+  });
+
+  it.each(["canceled", "incomplete_expired"])("opens checkout when the customer only has %s subscriptions", async (status) => {
+    readProfile.mockResolvedValue({ data: { plan: "free", stripe_customer_id: "cus_synthetic" }, error: null });
+    listSubscriptions.mockResolvedValue({ data: [{ id: "sub_old", status }] });
     expect((await POST(new Request("https://personaudit.com/api/checkout/founding"))).status).toBe(200);
-    expect(createSession.mock.calls[0]?.[0].subscription_data).not.toHaveProperty("trial_period_days");
+    expect(createSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("skips the subscription lookup when the account has no Stripe customer", async () => {
+    readProfile.mockResolvedValue({ data: { plan: "free", stripe_customer_id: null }, error: null });
+    expect((await POST(new Request("https://personaudit.com/api/checkout/founding"))).status).toBe(200);
+    expect(listSubscriptions).not.toHaveBeenCalled();
+  });
+
+  it("fails closed and reports to Sentry when Stripe subscriptions cannot be read", async () => {
+    readProfile.mockResolvedValue({ data: { plan: "free", stripe_customer_id: "cus_synthetic" }, error: null });
+    listSubscriptions.mockRejectedValue(new Error("private stripe detail"));
+    const response = await POST(new Request("https://personaudit.com/api/checkout/founding"));
+    expect(response.status).toBe(503);
+    expect(await response.text()).not.toContain("private stripe detail");
+    expect(createSession).not.toHaveBeenCalled();
+    expect(reservation).toBeNull();
+    expect(captureException).toHaveBeenCalledWith(expect.any(Error), expect.objectContaining({ tags: expect.objectContaining({ route: "checkout", stage: "subscription-guard" }) }));
   });
 
   it("returns a retryable response without leaking provider errors", async () => {

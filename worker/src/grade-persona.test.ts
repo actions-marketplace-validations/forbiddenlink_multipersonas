@@ -12,10 +12,14 @@ import {
 } from "./grade-persona.js";
 
 describe("gradePersonaEnabled", () => {
-  it("is on only for the exact string 1", () => {
+  it("is on by default when the variable is unset or empty", () => {
+    expect(gradePersonaEnabled({})).toBe(true);
+    expect(gradePersonaEnabled({ GRADE_PERSONA_ENABLED: "" })).toBe(true);
+  });
+  it("stays on for 1", () => {
     expect(gradePersonaEnabled({ GRADE_PERSONA_ENABLED: "1" })).toBe(true);
   });
-  it.each([undefined, "", "0", "true", "yes", " 1", "1 ", "on"])("is off for %j", (v) => {
+  it.each(["0", "false", "off", "no", " 0", "0 ", "FALSE"])("is the opt-out for %j", (v) => {
     expect(gradePersonaEnabled({ GRADE_PERSONA_ENABLED: v })).toBe(false);
   });
 });
@@ -33,9 +37,9 @@ describe("gradePersonaDailyCap", () => {
 });
 
 describe("gradePersonaPlan", () => {
-  it("skips without touching the counter when the flag is off", async () => {
+  it("skips without touching the counter when the opt-out is set", async () => {
     let calls = 0;
-    const plan = await gradePersonaPlan({}, async () => { calls++; return true; });
+    const plan = await gradePersonaPlan({ GRADE_PERSONA_ENABLED: "0" }, async () => { calls++; return true; });
     expect(plan).toBe("off");
     expect(calls).toBe(0);
   });
@@ -78,7 +82,6 @@ const step = (n: number, reasoning?: string) => ({
   step: n, action: "click", detail: "", pageUrl: `https://x.test/${n}`, screenshotPath: `/o/s${n}.png`, timestamp: 0, reasoning,
 });
 const input = (over: Partial<GradePersonaInput> = {}): GradePersonaInput => ({
-  persona: { id: "impatient-executive", name: "Rachel", description: "a busy VP on her phone" },
   goalCompleted: false,
   totalSteps: 3,
   steps: [step(1, "I see the headline."), step(2), step(3, "I cannot find pricing anywhere.")],
@@ -104,6 +107,12 @@ describe("summarizeGradePersona", () => {
     expect(s.quotes).toEqual([]);
     expect(s.stuckStep).toBeNull();
   });
+  it("treats an interrupted walk with recorded steps as inconclusive", () => {
+    expect(summarizeGradePersona(input({ executionFailed: true }))).toMatchObject({
+      outcome: "inconclusive", stuckStep: null,
+    });
+  });
+
   it("keeps at most two quotes and truncates long ones", () => {
     const long = "word ".repeat(200);
     const s = summarizeGradePersona(input({ steps: [step(1, long), step(2, "b"), step(3, "c")] }));

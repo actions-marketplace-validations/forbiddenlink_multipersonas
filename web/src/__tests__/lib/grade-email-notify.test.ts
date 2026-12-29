@@ -54,7 +54,8 @@ describe("sendGradeEmail", () => {
     const message = vi.mocked(deps.send).mock.calls[0]![0];
     expect(message.to).toBe(ADDRESS);
     expect(message.text).toContain(`https://personaudit.com/grade/${TOKEN}`);
-    expect(message.subject).toContain("scored B");
+    expect(message.subject).toBe("Your accessibility grade is ready");
+    expect(message.subject).not.toContain("example.com");
     expect(message.idempotencyKey).toBe(`grade-email-${TOKEN}`);
     expect(state.email).toBeNull();
     expect(state.finished).toEqual([true]);
@@ -106,7 +107,7 @@ describe("sendGradeEmail", () => {
     const { deps } = fakeStore();
     vi.mocked(deps.getScan).mockResolvedValueOnce({ entryUrl: "https://example.com/", letter: null, terminal: true });
     await sendGradeEmail(deps, TOKEN);
-    expect(vi.mocked(deps.send).mock.calls[0]![0].subject).toBe("We could not finish grading example.com");
+    expect(vi.mocked(deps.send).mock.calls[0]![0].subject).toBe("We could not finish your accessibility grade");
   });
 
   it("releases the claim and sends nothing if the grade vanished", async () => {
@@ -188,6 +189,35 @@ describe("captureGradeEmail", () => {
       p_window_seconds: 86400,
     });
     expect(String(args.p_to_key)).not.toContain("visitor");
+  });
+
+  const extraKey = async (email: string): Promise<Record<string, unknown>> => {
+    const db = rpcOk("saved");
+    await captureGradeEmail(db, { token: TOKEN, email, ip: "ip" });
+    return (db.rpc.mock.calls[0] as unknown as [string, Record<string, unknown>])[1];
+  };
+
+  it("groups +tag variants off the alias providers under one extra cap (SEC-101)", async () => {
+    const a = await extraKey("victim+a@corp.example");
+    const b = await extraKey("victim+b@corp.example");
+    expect(a.p_domain_max).toBe(3);
+    expect(String(a.p_domain_key)).toMatch(/^gradeemail:base:[0-9a-f]{64}$/);
+    expect(String(a.p_domain_key)).not.toContain("victim");
+    expect(a.p_domain_key).toBe(b.p_domain_key);
+  });
+
+  it("never groups different people on one domain, so nobody can block a company", async () => {
+    expect((await extraKey("alice+x@corp.example")).p_domain_key).not.toBe((await extraKey("bob+x@corp.example")).p_domain_key);
+    expect((await extraKey("alice@corp.example")).p_domain_key).toBeNull();
+  });
+
+  it("adds no extra cap on the alias providers, which the recipient cap already folds", async () => {
+    for (const email of ["someone+x@gmail.com", "someone@googlemail.com", "a+b@outlook.com"]) {
+      const db = rpcOk("saved");
+      await captureGradeEmail(db, { token: TOKEN, email, ip: "ip" });
+      const [, args] = db.rpc.mock.calls[0] as unknown as [string, Record<string, unknown>];
+      expect(args.p_domain_key).toBeNull();
+    }
   });
 
   it.each(["saved", "exists", "not_found", "expired", "rate_limited"] as const)("passes %s through", async (status) => {

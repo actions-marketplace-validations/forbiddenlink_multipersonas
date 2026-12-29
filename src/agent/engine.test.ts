@@ -2,7 +2,9 @@ import { describe, it, expect } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { Page } from "playwright";
-import { trimToWindow, HISTORY_WINDOW, executeAction, resolveModel, DEFAULT_MODEL } from "./engine.js";
+import { createAnthropic } from "@ai-sdk/anthropic";
+import { generateText } from "ai";
+import { cachedInstructions, trimToWindow, HISTORY_WINDOW, executeAction, resolveModel, DEFAULT_MODEL, isStuck } from "./engine.js";
 
 /**
  * Minimal fake Page for the click path. `resolveElement` tries an aria-ref
@@ -59,6 +61,33 @@ function fakePage(opts: {
 
 const user = (n: number) => ({ role: "user" as const, id: n });
 const assistant = (n: number) => ({ role: "assistant" as const, id: n });
+
+describe("cachedInstructions", () => {
+  it("reaches Anthropic as a cached system block, alongside messages", async () => {
+    // A real request through the provider with a fake fetch: a shape-only test
+    // passed while the SDK rejected system messages inside `messages` outright.
+    let body: { system?: unknown; messages?: unknown[] } = {};
+    const provider = createAnthropic({
+      apiKey: "test-key-not-real",
+      fetch: async (_url, init) => {
+        body = JSON.parse(String(init?.body));
+        return new Response(JSON.stringify({
+          id: "m", type: "message", role: "assistant", model: "x",
+          content: [{ type: "text", text: "ok" }], stop_reason: "end_turn",
+          usage: { input_tokens: 10, output_tokens: 1, cache_read_input_tokens: 7, cache_creation_input_tokens: 3 },
+        }), { headers: { "content-type": "application/json" } });
+      },
+    });
+    const result = await generateText({
+      model: provider("claude-sonnet-5"),
+      instructions: cachedInstructions("You are a cautious buyer."),
+      messages: [{ role: "user", content: "step 1" }],
+    });
+    expect(body.system).toEqual([{ type: "text", text: "You are a cautious buyer.", cache_control: { type: "ephemeral" } }]);
+    expect(body.messages).toHaveLength(1);
+    expect(result.usage.inputTokenDetails).toMatchObject({ cacheReadTokens: 7, cacheWriteTokens: 3 });
+  });
+});
 
 describe("trimToWindow", () => {
   it("returns the conversation untouched when it fits", () => {
@@ -421,5 +450,33 @@ describe("engine fences browser error text (AIR-003)", () => {
   it("routes Playwright error messages through the untrusted fence", () => {
     expect(src).toMatch(/Action failed[^\n]*\$\{fenceUntrusted\(/);
     expect(src).not.toMatch(/`Action failed: \$\{errMsg\}`/);
+  });
+});
+
+describe("isStuck", () => {
+  const step = (action: string, detail: string, scrollY?: number, pageUrl = "https://site.test/") =>
+    ({ action, detail, pageUrl, ...(scrollY === undefined ? {} : { scrollY }) });
+
+  it("does not count scrolls that moved the page as stuck (Maria, myaqualog.com 2026-10-20)", () => {
+    expect(isStuck([step("scroll", "down", 600), step("scroll", "down", 1200)], 2)).toBe(false);
+  });
+
+  it("counts scrolls that no longer move the page as stuck", () => {
+    expect(isStuck([step("scroll", "down", 2400), step("scroll", "down", 2400)], 2)).toBe(true);
+  });
+
+  it("does not count the same click on different pages as stuck", () => {
+    expect(isStuck([
+      step("click", "Next", 0, "https://site.test/p/1"),
+      step("click", "Next", 0, "https://site.test/p/2"),
+    ], 2)).toBe(false);
+  });
+
+  it("still counts an identical click on an unchanged page as stuck", () => {
+    expect(isStuck([step("click", "Buy", 0), step("click", "Buy", 0), step("click", "Buy", 0)], 3)).toBe(true);
+  });
+
+  it("falls back to action and target when scroll position is unknown", () => {
+    expect(isStuck([step("click", "Buy"), step("click", "Buy")], 2)).toBe(true);
   });
 });

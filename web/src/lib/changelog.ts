@@ -27,6 +27,81 @@ export const CHANGELOG_PR_BASE = "https://github.com/forbiddenlink/multipersonas
 
 export const CHANGELOG: ChangelogEntry[] = [
   {
+    date: "2026-12-29",
+    text: "Security fix in the command-line tool, version 0.5.1: a .env file in the folder you run it from could make it start another program or route scans through a different proxy. Update if you run it inside projects you did not write. It now reads only four settings from .env and offers to install its browser on first run.",
+    pr: 341,
+  },
+  {
+    date: "2026-12-25",
+    text: "Grade a site again from its result and see what is fixed, what is new and what is still open. The homepage now shows an example report.",
+    pr: 331,
+  },
+  {
+    date: "2026-12-23",
+    text: "When a persona submits a malformed finding, it is now told what was wrong so it can correct it, and a recommendation written into the description is recovered instead of losing the finding.",
+    pr: 328,
+  },
+  {
+    date: "2026-12-17",
+    text: "The new ai-readiness command checks robots.txt, sitemaps, llms.txt, structured data, and server-rendered content.",
+    pr: 307,
+  },
+  {
+    date: "2026-12-01",
+    text: "run --fail-on-task-regression now fails when its baseline file is missing, instead of passing every run on a typo'd path.",
+    pr: 286,
+  },
+  {
+    date: "2026-12-01",
+    text: "personaudit now states its real minimum, Node 22.12, and the GitHub Action installs only the CLI instead of the whole workspace.",
+    pr: 280,
+  },
+  {
+    date: "2026-12-01",
+    text: "The keyboard check no longer reports focus as stuck when it moves through controls inside a same-origin iframe.",
+    pr: 279,
+  },
+  {
+    date: "2026-11-29",
+    text: "--count and --max-pages reject non-numbers and out-of-range values up front, before any browser or model work starts.",
+    pr: 272,
+  },
+  {
+    date: "2026-11-28",
+    text: "scan now lists checks that need human review, flags clickable elements you cannot reach by keyboard, and checks that identical links lead to the same place.",
+    pr: 269,
+  },
+  {
+    date: "2026-11-28",
+    text: "When the --fail-on gate fails, the worst defects are listed first.",
+    pr: 268,
+  },
+  {
+    date: "2026-11-15",
+    text: "The GitHub Action's pull request comment shows the command to run the same scan yourself.",
+    pr: 262,
+  },
+  {
+    date: "2026-11-13",
+    text: "In hosts that support MCP Apps, scan_site results open as a panel with severity filters and a button to ask for a fix.",
+    pr: 254,
+  },
+  {
+    date: "2026-11-04",
+    text: "Four new everyday personas: a comparison shopper, a returning customer on mobile, a skeptical evaluator, and a small-business buyer.",
+    pr: 244,
+  },
+  {
+    date: "2026-10-29",
+    text: "New ai-agent-visitor persona tests whether an automated visitor, such as a booking or shopping agent, can finish your main task.",
+    pr: 227,
+  },
+  {
+    date: "2026-10-29",
+    text: "run can now fail CI when a goal a persona used to finish is blocked, using --task-baseline and --fail-on-task-regression.",
+    pr: 226,
+  },
+  {
     date: "2026-10-28",
     text: "New: personaudit mcp runs a local MCP server, so a coding agent can scan a site and check it against your baseline before you review the change. Deterministic, no API key.",
     pr: 223,

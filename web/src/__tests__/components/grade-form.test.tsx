@@ -71,6 +71,34 @@ describe("GradeForm", () => {
     expect(push).toHaveBeenCalledWith(`/grade/${token}`);
   });
 
+  it("explains a dropped connection instead of showing the browser's own error", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => { throw new TypeError("Failed to fetch"); }));
+
+    render(<GradeForm />);
+    fireEvent.change(screen.getByLabelText("Public website URL"), { target: { value: "example.com" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /grade this site/i }));
+    });
+
+    expect(screen.getByRole("alert")).toHaveTextContent("Check your connection and try again.");
+    expect(screen.queryByText(/Failed to fetch/)).toBeNull();
+  });
+
+  it("carries the earlier grade through a re-grade so the result can compare them", async () => {
+    const before = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const token = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    window.history.pushState({}, "", `/grade?url=https%3A%2F%2Fexample.com%2F&from=${before}`);
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ token })));
+
+    render(<GradeForm />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /grade this site/i }));
+    });
+
+    expect(push).toHaveBeenCalledWith(`/grade/${token}?from=${before}`);
+    window.history.pushState({}, "", "/");
+  });
+
   it("prefills the field from ?url= for a re-grade", async () => {
     window.history.pushState({}, "", "/grade?url=https%3A%2F%2Fexample.com%2Fa");
     render(<GradeForm />);
@@ -115,6 +143,11 @@ describe("GradeForm while the human check is pending", () => {
     vi.doMock("@marsidev/react-turnstile", () => ({ Turnstile: () => null }));
     const { GradeForm: PendingForm } = await import("@/components/grade-form");
     render(<PendingForm />);
+
+    // Nothing checks before the visitor engages, so the button must not claim to be busy.
+    expect(screen.getByRole("button", { name: "Grade this site" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /checking you.re human/i })).not.toBeInTheDocument();
+    fireEvent.focus(screen.getByLabelText("Public website URL"));
 
     const button = screen.getByRole("button", { name: /checking you.re human/i });
     expect(button).toHaveAttribute("aria-disabled", "true");

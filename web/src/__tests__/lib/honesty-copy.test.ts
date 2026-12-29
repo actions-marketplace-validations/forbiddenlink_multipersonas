@@ -14,14 +14,14 @@ describe("marketing copy stays honest about hosted vs CLI", () => {
   it("does not call behind-login a Pro layer on the homepage", () => {
     const src = read("src/app/page.tsx");
     expect(src).not.toMatch(/Behind-login crawls and persona task-success are the/);
-    expect(src).toMatch(/Scan signed-in flows with the free CLI; the session\s+never leaves your machine/);
-    expect(src).toMatch(/Persona runs · Solo and up/);
+    expect(src).toMatch(/Save a browser session on your machine, scan locally/);
+    expect(src).toMatch(/Paid plans let you choose a task/);
   });
 
   it("does not promise that signup records persona task-success for free accounts", () => {
     const src = read("src/app/page.tsx");
     expect(src).not.toMatch(/every grade you run becomes a record/);
-    expect(src).toMatch(/dashboard/);
+    expect(src).toMatch(/built-in AI visitor when available/);
   });
 
   it("does not say scheduled re-scans are unbuilt", () => {
@@ -118,8 +118,8 @@ describe("marketing copy avoids compliance claims and qualifies behind-login", (
   it("qualifies behind-login in the footer and hero body as CLI/local", () => {
     expect(read("src/components/site-footer.tsx")).toMatch(/behind the login with the CLI/);
     const home = read("src/app/page.tsx");
-    expect(home).toMatch(/with the free CLI/);
-    expect(home).toMatch(/label="behind the login, on your machine"/);
+    expect(home).toMatch(/Scan signed-in pages with the CLI/);
+    expect(home).toMatch(/scan locally/);
   });
 });
 
@@ -130,11 +130,11 @@ describe("guide and share-card copy keeps behind-login on the CLI", () => {
     expect(src).toMatch(/the CLI reaches authenticated pages/);
   });
 
-  it("the OG image names the CLI instead of implying a hosted login scan", () => {
+  it("the homepage share card describes the public grade and its scope", () => {
     const src = read("src/app/opengraph-image.tsx");
-    expect(src).not.toMatch(/Scan behind the login\. Keep the password\./);
-    expect(src).toMatch(/Scan behind the login with the CLI\./);
-    expect(src).toMatch(/behind the login with the CLI/);
+    expect(src).toMatch(/Get a free accessibility grade for your site/);
+    expect(src).toMatch(/Check up to 10 public pages/);
+    expect(src).not.toMatch(/behind the login/i);
   });
 });
 
@@ -196,10 +196,18 @@ describe("grade result page: fix-first and coverage copy stays honest", () => {
     expect(src).toMatch(/CLI/);
   });
 
-  it("puts the coverage line and Fix these first on the result page", () => {
+  it("puts the coverage line and Fix these first on the result page, ahead of the full list", () => {
     const src = read("src/app/grade/[token]/page.tsx");
-    expect(src).toMatch(/<GradeCoverageNote needsReview=\{report\.needsReview\} \/>/);
-    expect(src).toMatch(/<GradeFixFirst /);
+    const cover = src.indexOf("<GradeCoverSheet");
+    const note = src.indexOf("<GradeCoverageNote");
+    const coverage = src.indexOf("<GradeCoverage report");
+    const fix = src.indexOf("<GradeFixFirst");
+    const findings = src.indexOf('id="findings"');
+    expect(cover).toBeGreaterThan(-1);
+    expect(note).toBeGreaterThan(cover);
+    expect(coverage).toBeGreaterThan(note);
+    expect(fix).toBeGreaterThan(coverage);
+    expect(findings).toBeGreaterThan(fix);
   });
 });
 
@@ -313,7 +321,7 @@ describe("free first-run copy (W3) stays honest", () => {
     expect(page).toMatch(/<PaidPanelsNote \/>/);
     // Issue work, the task form and the schedule form only render for plans that can use them.
     expect(page).toMatch(/\{canRunPersonas \? \(\s*<>\s*<BoxDivider label="issue work"/);
-    expect(page).toMatch(/\{canRunPersonas \? \(\s*<div className="min-w-0">\s*<BoxDivider label="task to test"/);
+    expect(page).toMatch(/\{canRunPersonas \? \(\s*<div className="min-w-0">\s*<BoxDivider id="task-to-test" label="task to test"/);
     expect(page).not.toMatch(/Assign owners on audit findings[\s\S]{0,40}Free/);
     const note = read("src/components/paid-panels-note.tsx");
     expect(note).toMatch(/On Solo and up/);
@@ -354,7 +362,7 @@ describe("W5 messaging: one meaning of persona, legal facts carry the disclaimer
   });
 
   it("explains persona as an AI agent that tries a task, on home", () => {
-    expect(read("src/app/page.tsx")).toMatch(/AI personas browse your site toward a goal/);
+    expect(read("src/app/page.tsx")).toMatch(/choose a task, try it with multiple AI visitors/);
   });
 });
 

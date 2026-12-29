@@ -9,6 +9,7 @@ import { FirstRunChecklist } from "@/components/forensic/first-run-checklist";
 import { ClaimGradeForm } from "@/components/claim-grade-form";
 import { firstRunSteps } from "@/lib/first-run-steps";
 import { listProjects } from "@/lib/projects";
+import { parseTaskDefinition } from "@engine/tasks/definition";
 import { createClient } from "@/lib/supabase/server";
 import { listAudits } from "@/lib/audits";
 import { getSessionPlan, planAllowsPersonas, projectLimitFor } from "@/lib/entitlements";
@@ -26,12 +27,18 @@ export default async function DashboardPage() {
   const {
     data: { user },
   } = await supabase.auth.getUser();
-  const [audits, plan, grades, projects] = await Promise.all([
+  const [audits, plan, gradeList, projects] = await Promise.all([
     listAudits(supabase, 20),
     getSessionPlan(supabase, user?.id ?? null),
-    user ? listGraderScansForUser(user.id) : Promise.resolve([]),
+    user
+      ? listGraderScansForUser(user.id).then(
+          (rows) => ({ rows, unavailable: false }),
+          () => ({ rows: [], unavailable: true }),
+        )
+      : Promise.resolve({ rows: [], unavailable: false }),
     listProjects(supabase),
   ]);
+  const grades = gradeList.rows;
   const canRunPersonas = planAllowsPersonas(plan);
 
   // Severity roll-up across recent runs — axe verdicts only (never persona opinion).
@@ -93,7 +100,18 @@ export default async function DashboardPage() {
         <section aria-labelledby="scan-heading" className="min-w-0">
           <ExhibitHead plain label="New scan" className="mb-4" headingId="scan-heading" />
           {canRunPersonas ? (
-            <AuditForm key={user?.id} userId={user?.id} submitLabel="Run audit" projects={projects} projectLimit={projectLimitFor(plan)} />
+            <AuditForm
+              key={user?.id}
+              userId={user?.id}
+              submitLabel="Run audit"
+              projects={projects.map((p) => ({
+                id: p.id,
+                name: p.name,
+                url: p.url,
+                taskGoal: parseTaskDefinition(p.task_definition)?.goal ?? null,
+              }))}
+              projectLimit={projectLimitFor(plan)}
+            />
           ) : (
             <div className="sheet flex flex-col gap-4 p-5 sm:flex-row sm:items-center sm:justify-between">
               <p className="max-w-sm text-sm leading-relaxed text-muted-foreground">
@@ -142,6 +160,9 @@ export default async function DashboardPage() {
       <div className="mt-10 grid gap-10 lg:grid-cols-[minmax(0,0.8fr)_minmax(0,1.2fr)]">
         <section aria-labelledby="grades-heading" className="min-w-0">
           <ExhibitHead plain label="Saved grades" className="mb-4" headingId="grades-heading" />
+          {gradeList.unavailable ? (
+            <p className="mb-4 text-sm text-muted-foreground">Saved grades could not be loaded.</p>
+          ) : null}
           <GradeHistory grades={grades} />
           <div className="mt-6">
             <ClaimGradeForm />

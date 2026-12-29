@@ -12,7 +12,7 @@ import { StartSoloPlanButton } from "@/components/start-solo-plan-button";
 import { UnlockFoundingAccessButton } from "@/components/unlock-founding-access-button";
 import { isFoundingCheckoutOpen, isSoloCheckoutOpen } from "@/lib/founding-checkout";
 import { PROJECT_LIMITS } from "@/lib/entitlements";
-import { trialPeriodDays } from "@/lib/plans";
+import { PLANS, trialPeriodDays } from "@/lib/plans";
 
 // The title and description must not advertise a price the visible page says is not buyable yet.
 export function generateMetadata(): Metadata {
@@ -20,11 +20,11 @@ export function generateMetadata(): Metadata {
   return {
     alternates: { canonical: "/pricing" },
     title: soloOpen
-      ? "Pricing: persona runs from $39, free CLI"
-      : "Pricing: free CLI, persona runs not open yet",
+      ? `Pricing: free grade, plans from $${PLANS.solo.monthlyUsd}`
+      : "Pricing: free grade and CLI, paid plans not open yet",
     description: soloOpen
-      ? "Persona runs show where visitors get stuck, with the screenshot and their own words. They start at $39/month with hosted projects and scheduled re-scans. The keyless CLI and CI accessibility gate are free forever. Agency founding access adds white-label reports."
-      : "Persona runs show where visitors get stuck, with the screenshot and their own words. They are not open for purchase yet. The keyless CLI and CI accessibility gate are free forever.",
+      ? `Grade any public site free, with no account. Plans from $${PLANS.solo.monthlyUsd}/month add scan history, scheduled re-scans, and AI visitors that try a task. The CLI and CI accessibility gate are free forever. Agency founding access adds white-label reports.`
+      : "Grade any public site free, with no account. The CLI and CI accessibility gate are free forever. Paid plans with AI visitor runs are not open for purchase yet.",
   };
 }
 
@@ -58,12 +58,12 @@ const TIERS: Tier[] = [
       "Hosted grade on up to 10 public pages, no signup",
       `${PROJECT_LIMITS.free} hosted project`,
     ],
-    limits: "No scheduled scans, no hosted persona runs (AI agents that try a task on your site), no exported evidence report.",
+    limits: "A free grade can include one built-in AI visitor when available. Solo adds custom task runs, scheduled scans, and evidence exports.",
   },
   {
     id: "solo",
     name: "Solo",
-    price: "$39",
+    price: `$${PLANS.solo.monthlyUsd}`,
     cadence: "per month",
     who: "One developer or freelancer who wants to see where visitors get stuck on a handful of sites.",
     features: [
@@ -79,7 +79,7 @@ const TIERS: Tier[] = [
   {
     id: "agency",
     name: "Agency founding",
-    price: "$199",
+    price: `$${PLANS.founding.monthlyUsd}`,
     cadence: "per month",
     who: "Agencies shipping many client sites under ADA and EAA pressure.",
     features: [
@@ -103,10 +103,12 @@ type Availability = "yes" | "no" | "roadmap" | string;
  * with no gate behind it is the same defect as a gate the page does not mention.
  */
 const CAPABILITY_LEDGER: { capability: string; note?: string; plans: Record<Tier["id"], Availability> }[] = [
-  { capability: "Persona runs", note: "Public flows, hosted. Task success and stuck moments, labeled AI opinion", plans: { free: "no", solo: "yes", agency: "yes" } },
+  { capability: "Built-in AI visitor with the free grade", note: "One visitor when available", plans: { free: "yes", solo: "yes", agency: "yes" } },
+  { capability: "Custom persona runs", note: "Public flows, hosted. Task success and stuck moments, labeled AI opinion", plans: { free: "no", solo: "yes", agency: "yes" } },
   { capability: "Public-page axe-core grade", note: "Hosted, no signup", plans: { free: "yes", solo: "yes", agency: "yes" } },
   { capability: "Behind-login axe-core scan", note: "CLI only; the session stays on your machine", plans: { free: "yes", solo: "yes", agency: "yes" } },
   { capability: "CI gate on new defects only", note: "Baseline + fail-on, keyless", plans: { free: "yes", solo: "yes", agency: "yes" } },
+  { capability: "CI gate on persona goals", note: "CLI run with your own Anthropic key; fails when a goal reached in the baseline is now blocked", plans: { free: "yes", solo: "yes", agency: "yes" } },
   {
     capability: "Hosted projects",
     plans: {
@@ -207,16 +209,15 @@ export default function PricingPage() {
             <div className="grid gap-10 lg:grid-cols-[minmax(0,1.1fr)_minmax(0,0.9fr)] lg:items-center lg:gap-16">
               <div className="min-w-0">
                 <h1 className="display max-w-2xl text-[clamp(2.2rem,4.6vw,3.5rem)] leading-[1.05]">
-                  Persona runs show where visitors get stuck. The scan under them{" "}
-                  <span className="mark-sweep">is free.</span>
+                  Grade a site free. Pay to{" "}
+                  <span className="mark-sweep">keep checking it.</span>
                 </h1>
                 <p className="mt-6 max-w-xl text-lg leading-relaxed text-muted-foreground">
-                  On Solo and up, AI personas browse your site toward a goal and show you the
-                  screenshot and their own words where they stall. The evidence under that is free:
-                  the CLI runs axe-core, a widely used open-source accessibility engine that Google
-                  Lighthouse also uses, at every state it reaches, including behind a login, with
-                  no API key and no account. You pay for persona runs, history, and reports a
-                  client can read, not for the scan itself.
+                  Grade any public site with no account. The CLI is free too, and it scans behind a
+                  login on your own machine. Both run axe-core, the open-source accessibility engine
+                  Google Lighthouse also uses. Paid plans add scan history, scheduled re-scans, AI
+                  visitors that try a task and show you where they stall, and reports a client can
+                  read.
                 </p>
                 <Link href="/grade" className={`${PRIMARY_CTA} mt-8`}>
                   Grade a site free
@@ -449,7 +450,7 @@ export default function PricingPage() {
                 Agency founding access is $199 a month, no sales call.
               </p>
             </div>
-            <div className="sheet min-w-0 p-6 sm:p-8">
+            <div className="sheet min-w-0 self-start p-6 sm:p-8">
               <p className="label-mono">Free tools, and where they stop</p>
               <p className="mt-3 max-w-md font-serif text-[1.0625rem] leading-relaxed">
                 WAVE, Lighthouse CI, and pa11y-ci are free and worth running. Personaudit keys each
@@ -471,7 +472,7 @@ export default function PricingPage() {
         <section aria-labelledby="faq-heading" className="border-t border-border bg-card section-y">
           <div className="frame-narrow">
             <h2 id="faq-heading" className="display text-[clamp(1.9rem,3.4vw,2.6rem)] leading-[1.08]">
-              The questions a serious buyer actually asks.
+              Plan questions
             </h2>
             <div className="mt-10 border-t border-border">
               {PRICING_FAQS.map((faq) => (

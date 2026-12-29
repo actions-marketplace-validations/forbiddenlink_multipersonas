@@ -14,6 +14,7 @@ const GROUPS: { title: string; links: { href: string; label: string; external?: 
       { href: "/for-agencies", label: "For agencies" },
       { href: "/docs", label: "CLI docs" },
       { href: "/compare", label: "Compare" },
+      { href: "https://remedylog.com", label: "RemedyLog: fix records", external: true },
     ],
   },
   {
@@ -63,7 +64,7 @@ export function SiteFooter({
               crawl reaches, including behind the login with the CLI, run locally.
             </p>
           </div>
-          <nav aria-label="Footer" className="grid grid-cols-2 gap-8 sm:grid-cols-3">
+          <nav aria-label="Footer" className="grid grid-cols-2 gap-8 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
             {GROUPS.map((g) => (
               <div key={g.title} className="min-w-0">
                 <p className="label-mono">{g.title}</p>
@@ -71,7 +72,7 @@ export function SiteFooter({
                   {g.links.map((l) => (
                     <li key={l.href}>
                       {l.external ? (
-                        <a href={l.href} className={`${FOOTER_LINK} break-all`}>
+                        <a href={l.href} className={`${FOOTER_LINK} break-words`}>
                           {l.label}
                         </a>
                       ) : (

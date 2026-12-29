@@ -12,9 +12,14 @@ const DEFAULT_DAILY_CAP = 50;
 const MAX_QUOTES = 2;
 const MAX_QUOTE_CHARS = 240;
 
-/** Only the exact string "1" turns the walk on. Anything else keeps today's axe-only behaviour. */
+const OPT_OUT = new Set(["0", "false", "off", "no"]);
+
+/**
+ * On by default. Setting GRADE_PERSONA_ENABLED to 0, false, off or no turns the walk off and
+ * restores axe-only grades. The daily cap below still bounds model spend either way.
+ */
 export function gradePersonaEnabled(env: Record<string, string | undefined> = process.env): boolean {
-  return env.GRADE_PERSONA_ENABLED === "1";
+  return !OPT_OUT.has((env.GRADE_PERSONA_ENABLED ?? "").trim().toLowerCase());
 }
 
 export function gradePersonaDailyCap(env: Record<string, string | undefined> = process.env): number {
@@ -49,8 +54,8 @@ export function selectGradePersona(library: Record<string, unknown>): unknown {
 }
 
 export interface GradePersonaInput {
-  persona: { id: string; name: string; description: string };
   goalCompleted: boolean;
+  executionFailed?: boolean;
   totalSteps: number;
   steps: { step: number; pageUrl: string; screenshotPath: string; reasoning?: string }[];
 }
@@ -77,7 +82,7 @@ function clean(text: string): string {
 export function summarizeGradePersona(input: GradePersonaInput): GradePersonaSummary {
   const steps = input.steps;
   const outcome: GradePersonaOutcome =
-    steps.length === 0 ? "inconclusive" : input.goalCompleted ? "reached" : "stuck";
+    steps.length === 0 || input.executionFailed ? "inconclusive" : input.goalCompleted ? "reached" : "stuck";
 
   const spoken = steps
     .map((s) => (s.reasoning ?? "").trim())

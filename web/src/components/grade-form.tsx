@@ -8,7 +8,8 @@ import { Button } from "@/components/ui/button";
 import { safeAnalyticsHost, trackProductEvent } from "@/lib/analytics";
 import { GradeEmailField } from "@/components/grade-email-field";
 import { normalizeGradeEmail } from "@/lib/grade-email";
-import { rememberGradeToken } from "@/lib/grade-tokens";
+import { gradeResultPath, previousGradeToken } from "@/lib/grade-compare";
+import { rememberGradeEmailRequest, rememberGradeToken } from "@/lib/grade-tokens";
 import { normalizeGradeInput, prefillFromSearch } from "@/lib/grade-url";
 
 // Public site key is safe to expose (that's its purpose). When unset (local/preview),
@@ -92,6 +93,9 @@ export function GradeForm() {
   const turnstileReady = !TURNSTILE_SITE_KEY || turnstileToken !== null;
   const showStalled = !turnstileReady && challengeStalled;
   const showNeedsClick = !turnstileReady && challengeNeedsClick && !challengeStalled;
+  // Nothing is checking until the visitor engages (the widget mounts lazily, above), so
+  // the button only reads as busy once the check has actually started.
+  const showChecking = !turnstileReady && challengeArmed && !showStalled && !showNeedsClick;
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -170,6 +174,7 @@ export function GradeForm() {
         turnstile_configured: Boolean(TURNSTILE_SITE_KEY),
       });
       if (emailNormalized) {
+        rememberGradeEmailRequest(token, data.emailStatus);
         // Surface and outcome only. The address never goes to analytics.
         trackProductEvent("grade_email_requested", {
           surface: "form",
@@ -177,13 +182,15 @@ export function GradeForm() {
         });
       }
       rememberGradeToken(token);
-      router.push(`/grade/${token}`);
+      const from = previousGradeToken(new URLSearchParams(window.location.search).get("from"));
+      router.push(gradeResultPath(token, from));
     } catch (err) {
       resetTurnstile();
       setError(
-        err instanceof Error
+        // fetch rejects with a TypeError ("Failed to fetch") when the request never got through.
+        err instanceof Error && !(err instanceof TypeError)
           ? err.message
-          : "Failed to connect to the server. Please try again.",
+          : "We couldn't reach Personaudit. Check your connection and try again.",
       );
       trackProductEvent("grade_submit_rejected", { reason: "network_error" });
     } finally {
@@ -236,10 +243,10 @@ export function GradeForm() {
             onClick={!turnstileReady ? (e) => e.preventDefault() : undefined}
             className="h-12 shrink-0 px-6 aria-disabled:cursor-wait"
           >
-            {!loading && !turnstileReady && !showStalled && !showNeedsClick ? <WaitSpinner /> : null}
+            {!loading && showChecking ? <WaitSpinner /> : null}
             {loading
               ? "Queuing grade"
-              : !turnstileReady && !showStalled && !showNeedsClick
+              : showChecking
                 ? "Checking you\u2019re human\u2026"
                 : "Grade this site"}
           </Button>

@@ -23,9 +23,10 @@ vi.mock("../security/browser.js", () => ({
     newContext: async () => ({ route: vi.fn(), newPage: async () => page, newCDPSession: async () => ({ send }) }),
   }),
 }));
-vi.mock("../security/url-guard.js", async (original) => ({
-  ...await original<typeof import("../security/url-guard.js")>(),
-  assertUrlAllowed: async (url: string) => new URL(url),
+// The synthetic browser never opens a socket. Stub DNS so both URL guard
+// checks can run without reaching an external resolver.
+vi.mock("node:dns/promises", () => ({
+  lookup: async () => [{ address: "93.184.215.14", family: 4 }],
 }));
 
 vi.mock("./axe-scan.js", async (original) => ({ ...await original<typeof import("./axe-scan.js")>(), runAxeScan: scan }));
@@ -47,6 +48,69 @@ beforeEach(() => {
   page.getByText.mockReturnValue({ all: async () => [] });
   page.screenshot.mockResolvedValue(undefined);
   send.mockResolvedValue({});
+});
+
+describe("malformed report_finding calls", () => {
+  const call = (toolName: string, input: object) => ({ text: "", toolCalls: [{ toolCallId: `${toolName}-1`, toolName, input }] });
+  const malformed = call("report_finding", { severity: "minor", title: "No recommendation" });
+  const offered = (n: number): boolean => {
+    const { tools, activeTools } = generateText.mock.calls[n]![0] as { tools: object; activeTools?: string[] };
+    return (activeTools ?? Object.keys(tools)).includes("report_finding");
+  };
+
+  it("withholds the tool after two in a row, then offers it again once the persona moves on", async () => {
+    generateText.mockResolvedValueOnce(malformed).mockResolvedValueOnce(malformed)
+      .mockResolvedValueOnce(call("misread", { selector: "Contact", expected: "a form", actual: "a heading" }));
+    const result = await runPersonaAgent("https://example.com", firstTimeVisitor, directory, { runAxe: false });
+    expect(generateText).toHaveBeenCalledTimes(4);
+    expect([0, 1, 2, 3].map(offered)).toEqual([true, true, false, true]);
+    expect(result.findings).toEqual([]);
+  });
+
+  it("keeps offering the tool after a single malformed call, and records the corrected finding", async () => {
+    generateText.mockResolvedValueOnce(malformed).mockResolvedValueOnce(call("report_finding", {
+      severity: "minor", category: "usability", title: "t", description: "d", recommendation: "r",
+    }));
+    const result = await runPersonaAgent("https://example.com", firstTimeVisitor, directory, { runAxe: false });
+    expect([0, 1, 2].map(offered)).toEqual([true, true, true]);
+    expect(result.findings).toHaveLength(1);
+  });
+
+  it("tells the model whether the field was missing or the wrong type", async () => {
+    generateText.mockResolvedValueOnce(malformed).mockResolvedValueOnce(call("report_finding", {
+      severity: "minor", category: "usability", title: "t", description: "d", recommendation: ["r"],
+    }));
+    await runPersonaAgent("https://example.com", firstTimeVisitor, directory, { runAxe: false });
+    const sent = JSON.stringify((generateText.mock.calls[2]![0] as { messages: unknown }).messages);
+    expect(sent).toContain("recommendation is missing");
+    expect(sent).toContain("recommendation must be type string, not array");
+  });
+
+  it("records a finding whose recommendation leaked into the description, and hides the broken call", async () => {
+    generateText.mockResolvedValueOnce(call("report_finding", {
+      severity: "minor", category: "usability", title: "t",
+      description: 'd</description>\n<parameter name="recommendation">r</parameter>\n</invoke>\n',
+    }));
+    const rejected: string[] = [];
+    const result = await runPersonaAgent("https://example.com", firstTimeVisitor, directory, {
+      runAxe: false, onRejectedCall: (tool) => { rejected.push(tool); },
+    });
+    expect(result.findings).toMatchObject([{ description: "d", recommendation: "r" }]);
+    expect(rejected).toEqual([]);
+    expect(JSON.stringify((generateText.mock.calls[1]![0] as { messages: unknown }).messages)).not.toContain("<parameter");
+  });
+
+  it("counts every kind of rejected call, including an unreadable finish", async () => {
+    generateText.mockResolvedValueOnce(malformed)
+      .mockResolvedValueOnce(call("misread", { selector: "Contact" }))
+      .mockResolvedValueOnce(call("wrong_click", { selector: "Contact" }))
+      .mockResolvedValueOnce(call("finish", { outcome: "achieved" }));
+    const rejected: string[] = [];
+    await runPersonaAgent("https://example.com", firstTimeVisitor, directory, {
+      runAxe: false, onRejectedCall: (tool) => { rejected.push(tool); },
+    });
+    expect(rejected).toEqual(["report_finding", "misread", "wrong_click", "finish"]);
+  });
 });
 
 describe("browser conditions are wired into persona runs", () => {

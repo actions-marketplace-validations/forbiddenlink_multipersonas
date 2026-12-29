@@ -2,7 +2,7 @@ import Link from "next/link";
 import type { GradeReport } from "@engine/grader/score";
 import { GradeVerdictStamp } from "@/components/dossier/grade-verdict-stamp";
 import { AXE_DOCS_VERSION } from "@/lib/grade-share";
-import { gradeOutcomes, pagesReached, scannedAtUtc, type OutcomeTone } from "@/lib/grade-cover";
+import { gradeOutcomes, scannedAtUtc, type OutcomeTone } from "@/lib/grade-cover";
 
 const TONE_COLOR: Record<OutcomeTone, string> = {
   fail: "var(--severity-critical)",
@@ -20,14 +20,17 @@ export function GradeCoverSheet({
   report,
   host,
   createdAt,
+  completedAt,
   token,
 }: {
   report: GradeReport;
   host: string;
   createdAt: string;
+  completedAt?: string | null;
   token: string;
 }) {
   const outcomes = gradeOutcomes(report);
+  const reportTime = completedAt ?? createdAt;
 
   return (
     <section aria-labelledby="grade-meaning-heading">
@@ -43,6 +46,14 @@ export function GradeCoverSheet({
             or below, a serious one at B or below. It is a count of what a tool could detect, not
             a finding about the whole site.
           </p>
+          {report.cappedOnRead && report.cappedBy ? (
+            <p className="redline-note mt-3 max-w-xl" data-testid="grade-capped-on-read">
+              Graded before the severity rule existed. This report was first shown with a higher
+              letter; it is held at {report.cappedBy.maxGrade} today because it has a{" "}
+              {report.cappedBy.impact} WCAG A/AA failure. The score is unchanged. Re-grade for a
+              result under the current method.
+            </p>
+          ) : null}
           <ul className="mt-4 space-y-2">
             {outcomes.map((o) => (
               <li key={o.id} className="grid grid-cols-[1.25rem_minmax(0,1fr)] gap-x-2 text-[0.9375rem] leading-snug">
@@ -55,6 +66,9 @@ export function GradeCoverSheet({
                 </span>
                 <span className={o.tone === "note" ? "text-muted-foreground" : "font-medium"}>
                   {o.label}
+                  {o.id === "manual" && report.needsReview ? (
+                    <>{" "}<a href="#manual-review" className="text-link">Review flagged checks</a></>
+                  ) : null}
                   {o.id === "untested" ? (
                     <>
                       {" "}
@@ -75,18 +89,26 @@ export function GradeCoverSheet({
       <dl className="mt-8 grid grid-cols-2 gap-x-6 gap-y-4 border-t border-border pt-5 md:grid-cols-4">
         <Fact label="Site" value={host} wrap />
         <Fact
-          label="Scanned"
-          value={<time dateTime={createdAt}>{scannedAtUtc(createdAt)}</time>}
+          label={completedAt ? "Completed" : "Requested"}
+          value={<time dateTime={reportTime}>{scannedAtUtc(reportTime)}</time>}
         />
-        <Fact label="Pages reached" value={pagesReached(report)} />
+        <Fact label="Public pages evaluated" value={
+          <>
+            <span className="block">{report.pagesScanned}</span>
+            {report.coverage && (
+              <a href="#coverage" className="text-link mt-1 block">
+                {report.coverage.skippedPages} discovered {report.coverage.skippedPages === 1 ? "URL" : "URLs"} unevaluated
+              </a>
+            )}
+          </>
+        } />
         <Fact label="Engine" value={`axe-core ${AXE_DOCS_VERSION}`} />
       </dl>
       <p className="mt-4 font-mono text-xs leading-relaxed text-muted-foreground">
         <span className="">Permalink</span>{" "}
         <Link href={`/grade/${token}`} className="text-link break-all">
           /grade/{token}
-        </Link>{" "}
-        <span aria-hidden="true">·</span> result as of {scannedAtUtc(createdAt)}
+        </Link>
       </p>
     </section>
   );

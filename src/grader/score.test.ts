@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { computeGrade, IMPACT_WEIGHT, type GradeRuleHit, type PageAxe } from "./score.js";
+import { computeGrade, IMPACT_WEIGHT, withCurrentSeverityCap, type GradeReport, type GradeRuleHit, type PageAxe } from "./score.js";
 
 const emptyImpacts = { critical: 0, serious: 0, moderate: 0, minor: 0 };
 
@@ -251,5 +251,78 @@ describe("computeGrade severity cap", () => {
       { url: "a", violationsByImpact: { ...emptyImpacts, critical: 1 }, passCount: 400, wcagAAViolations: 1 },
     ]);
     expect(r.grade).toBe("C");
+  });
+});
+
+describe("withCurrentSeverityCap (stored reports)", () => {
+  const rule = (impact: GradeRuleHit["impact"], wcagAA = true): GradeRuleHit =>
+    ({ id: `r-${impact}`, impact, nodes: 1, help: "h", wcagAA });
+  const stored = (grade: GradeReport["grade"], rules: GradeRuleHit[]) =>
+    ({ grade, rules } as Pick<GradeReport, "grade" | "rules" | "cappedBy">);
+
+  it("lowers a pre-cap A with a critical WCAG failure to C, marked as capped on read", () => {
+    // The 2026-10-06 W3C "bad" demo permalink: A 98 with critical image-alt, button-name, aria-allowed-attr.
+    const out = withCurrentSeverityCap(stored("A", [rule("critical"), rule("moderate", false)]));
+    expect(out.grade).toBe("C");
+    expect(out.cappedBy).toEqual({ impact: "critical", maxGrade: "C" });
+    expect(out.cappedOnRead).toBe(true);
+  });
+
+  it("holds a pre-cap A with only a serious failure at B", () => {
+    expect(withCurrentSeverityCap(stored("A", [rule("serious")])).grade).toBe("B");
+  });
+
+  it("ignores best-practice rules, which never move the letter", () => {
+    const out = withCurrentSeverityCap(stored("A", [rule("critical", false)]));
+    expect(out.grade).toBe("A");
+    expect(out.cappedOnRead).toBeUndefined();
+  });
+
+  it("never raises a letter that is already below the cap", () => {
+    expect(withCurrentSeverityCap(stored("D", [rule("critical")])).grade).toBe("D");
+  });
+
+  it("leaves reports that already recorded a cap untouched", () => {
+    const report = { ...stored("C", [rule("critical")]), cappedBy: { impact: "critical" as const, maxGrade: "C" as const } };
+    expect(withCurrentSeverityCap(report)).toBe(report);
+  });
+
+  it("matches what computeGrade would decide for the same failures", () => {
+    const page: PageAxe = {
+      url: "https://x.test/", passCount: 400, wcagAAViolations: 1,
+      violationsByImpact: { critical: 1, serious: 0, moderate: 0, minor: 0 },
+      rules: [rule("critical")],
+    };
+    const fresh = computeGrade([page]);
+    const legacy = withCurrentSeverityCap(stored("A", fresh.rules));
+    expect(legacy.grade).toBe(fresh.grade);
+  });
+
+  describe("legacy reports with counts but no rule detail (#275)", () => {
+    const counts = (rules: GradeRuleHit[] | undefined, total: number, wcag: number, byImpact: Partial<GradeReport["byImpact"]>) => ({
+      grade: "A" as const, score: 98, totalViolations: total, wcagAAViolations: wcag,
+      byImpact: { ...emptyImpacts, ...byImpact }, ...(rules ? { rules } : {}),
+    });
+
+    it.each([["missing", undefined], ["empty", []]] as const)("caps when rules are %s and counts prove a critical WCAG failure", (_label, rules) => {
+      const out = withCurrentSeverityCap(counts(rules as GradeRuleHit[] | undefined, 1, 1, { critical: 1 }));
+      expect(out.grade).toBe("C");
+      expect(out.cappedOnRead).toBe(true);
+      expect(out.score).toBe(98);
+    });
+
+    it("does not cap when the critical violation could be a best-practice one", () => {
+      const out = withCurrentSeverityCap(counts(undefined, 2, 1, { critical: 1, moderate: 1 }));
+      expect(out.grade).toBe("A");
+    });
+
+    it("caps serious at B when serious outnumbers every non-WCAG violation", () => {
+      expect(withCurrentSeverityCap(counts([], 3, 2, { serious: 2, minor: 1 })).grade).toBe("B");
+    });
+
+    it("leaves a report with no WCAG violations alone", () => {
+      const report = counts(undefined, 2, 0, { critical: 2 });
+      expect(withCurrentSeverityCap(report)).toBe(report);
+    });
   });
 });

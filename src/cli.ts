@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import "dotenv/config";
+import "./security/load-env.js"; // First: playwright reads the environment on import.
 import { Command } from "commander";
 import chalk from "chalk";
 import ora from "ora";
@@ -7,22 +7,27 @@ import * as fs from "fs";
 import * as path from "path";
 import { fileURLToPath } from "url";
 import { z } from "zod";
+import { positiveIntOption, MAX_PAGES_LIMIT, MAX_PERSONA_COUNT } from "./cli-args.js";
 import { personasByCategory, isBuiltinPersonaId } from "./personas/library.js";
 import { RETIRED_PERSONA_IDS } from "./personas/prebuilt.js";
 import { generatePersonasFromUrl, generatePersonasFromDescription } from "./personas/generator.js";
 import { runMultiPersonaTest, type ProgressEvent } from "./agent/orchestrator.js";
 import { crawl } from "./crawler/crawl.js";
 import { gradeScan } from "./grader/scan.js";
+import { checkAiReadiness } from "./ai-readiness/index.js";
+import { formatReport, exitCodeFor } from "./ai-readiness/format.js";
 import { evaluateGate, baselineFromFindings, type Baseline, type Severity } from "./crawler/gate.js";
 import { evaluateTaskGate, taskBaselineFromResults, taskBaselineSchema, taskStatuses, type TaskBaseline } from "./agent/task-gate.js";
 import { groupAxeByRule, generateScanReport } from "./report/generator.js";
 import { loadSuppressions, SuppressionsError, type Suppression } from "./crawler/suppressions.js";
 import { buildScanJson } from "./report/json.js";
-import { SEVERITIES } from "./domain/vocab.js";
+import { SEVERITIES, severityRank } from "./domain/vocab.js";
 import type { Persona } from "./personas/types.js";
 import { getAllPersonas, saveCustomPersona, deleteCustomPersona, isCustomPersona, personaSource, hasProjectPersonas, PROJECT_DIR } from "./personas/custom.js";
 import { generateSystemPrompt, PERSONA_ID_PATTERN } from "./personas/types.js";
 import { BrowserMissingError } from "./security/browser.js";
+import { offerBrowserInstall } from "./security/install-browser.js";
+import { initTracing, flushTracing } from "./telemetry/sentry.js";
 import { assertUrlAllowed, BlockedUrlError } from "./security/url-guard.js";
 import { captureSession, resolveSessionFile, sessionIsLive, SessionError } from "./auth/session.js";
 import * as readline from "node:readline/promises";
@@ -104,17 +109,17 @@ Docs: https://personaudit.com`,
 
 program
   .command("scan")
-  .description("Crawl a site and check every page for accessibility defects (no AI personas — deterministic and free)")
+  .description("Crawl a site and check every page for accessibility defects (no AI personas; deterministic and free)")
   .argument("<url>", "URL to scan")
   .option("-o, --output <path>", "Output directory", "./personaudit-report")
   .option("--session <file>", "Saved session from `personaudit auth`, to scan behind a login")
-  .option("--max-pages <n>", "How many states to crawl", "40")
+  .option("--max-pages <n>", "How many states to crawl", positiveIntOption("--max-pages", MAX_PAGES_LIMIT), 40)
   .option("--allow-private", "Allow localhost / private-network targets. For your own app or staging box.")
   .option("--fail-on <severity>", "Exit non-zero if a NEW defect at/above this severity is found (critical|serious|moderate|minor). For CI.")
   .option("--baseline <file>", "Compare against this baseline; only defects not in it count as new")
   .option("--suppressions <file>", "JSON file of accepted defects, each with reason, owner and expiry (YYYY-MM-DD). An expired one fails the gate while its defect remains")
   .option("--update-baseline", "Write the current defects to --baseline (or ./personaudit-baseline.json) and exit 0")
-  .action(async (url: string, options: { output: string; session?: string; maxPages: string; allowPrivate?: boolean; failOn?: string; baseline?: string; suppressions?: string; updateBaseline?: boolean }) => {
+  .action(async (url: string, options: { output: string; session?: string; maxPages: number; allowPrivate?: boolean; failOn?: string; baseline?: string; suppressions?: string; updateBaseline?: boolean }) => {
     if (options.failOn && !SEVERITIES.includes(options.failOn as (typeof SEVERITIES)[number])) {
       console.error(chalk.red(`  --fail-on must be one of: ${SEVERITIES.join(", ")}`));
       process.exit(1);
@@ -175,7 +180,7 @@ program
     const spinner = ora("Crawling...").start();
     const result = await crawl(url, {
       sessionFile: options.session,
-      maxPages: parseInt(options.maxPages, 10),
+      maxPages: options.maxPages,
       allowPrivate: options.allowPrivate,
       onPage: (pageUrl, i) => {
         spinner.text = `Crawling... ${i + 1} states, at ${pageUrl}`;
@@ -201,7 +206,7 @@ program
 
     fs.mkdirSync(options.output, { recursive: true });
     const reportPath = path.join(options.output, "scan.md");
-    fs.writeFileSync(reportPath, generateScanReport(url, result.findings, result.pagesVisited, result.skipped, options.suppressions ? gate.suppressions : undefined, result.brokenLinks));
+    fs.writeFileSync(reportPath, generateScanReport(url, result.findings, result.pagesVisited, result.skipped, options.suppressions ? gate.suppressions : undefined, result.brokenLinks, result.needsReview));
     const jsonPath = path.join(options.output, "scan.json");
     fs.writeFileSync(
       jsonPath,
@@ -213,6 +218,7 @@ program
           pagesVisited: result.pagesVisited,
           skipped: result.skipped,
           brokenLinks: result.brokenLinks,
+          needsReview: result.needsReview,
           baselineKeys: baseline ? new Set(baseline.keys) : null,
           baselinePath: options.baseline,
           fixed: gate.fixed,
@@ -230,6 +236,9 @@ program
       chalk.dim(` (${groupSev("critical")} critical, ${groupSev("serious")} serious) across ${result.findings.length} elements`));
     if (result.brokenLinks.length > 0) {
       console.log(chalk.yellow(`  Broken links: ${result.brokenLinks.length} same-site link(s) returned an error (listed in the report)`));
+    }
+    if (result.needsReview.length > 0) {
+      console.log(chalk.dim(`  Needs review: ${result.needsReview.length} item(s) axe could not decide (listed in the report, not counted)`));
     }
     if (result.skipped.length > 0) {
       console.log(chalk.yellow(`  Budget reached: ${result.skipped.length} more states not scanned (raise --max-pages)`));
@@ -254,7 +263,7 @@ program
     // --fail-on: the CI gate. Fail only on NEW defects at/above the threshold.
     if (options.failOn) {
       if (options.baseline && !baseline) {
-        console.log(chalk.yellow(`  No baseline at ${options.baseline} yet — every current defect counts as new. Create one with --update-baseline.`));
+        console.log(chalk.yellow(`  No baseline at ${options.baseline} yet, so every current defect counts as new. Create one with --update-baseline.`));
       }
 
       console.log("");
@@ -267,7 +276,7 @@ program
       // The new-defect count stays on its own "Gate FAILED: N new defect" line: the GitHub Action parses it.
       if (gate.failing.length > 0) {
         console.log(chalk.red(`  Gate FAILED: ${gate.failing.length} new defect(s) at/above ${options.failOn}`));
-        for (const d of gate.failing.slice(0, 10)) {
+        for (const d of [...gate.failing].sort((a, b) => severityRank(a.severity) - severityRank(b.severity)).slice(0, 10)) {
           console.log(chalk.dim(`    [${d.severity}] ${d.title}  ${d.target ?? ""}`));
         }
         if (gate.failing.length > 10) console.log(chalk.dim(`    …and ${gate.failing.length - 10} more`));
@@ -304,9 +313,9 @@ program
   .command("grade")
   .description("Crawl and grade a public site on WCAG A/AA axe-core findings (fast, deterministic, keyless)")
   .argument("<url>", "Public URL to grade")
-  .option("--max-pages <n>", "How many pages to crawl and grade", "10")
+  .option("--max-pages <n>", "How many pages to crawl and grade", positiveIntOption("--max-pages", MAX_PAGES_LIMIT), 10)
   .option("--json", "Output raw JSON report")
-  .action(async (url: string, options: { maxPages: string; json?: boolean }) => {
+  .action(async (url: string, options: { maxPages: number; json?: boolean }) => {
     try {
       await assertUrlAllowed(url);
     } catch (error) {
@@ -326,7 +335,7 @@ program
 
     const spinner = ora("Grading...").start();
     const result = await gradeScan(url, {
-      maxPages: parseInt(options.maxPages, 10),
+      maxPages: options.maxPages,
       onPage: (pageUrl, i) => {
         spinner.text = `Grading... ${i + 1} states, at ${pageUrl}`;
       },
@@ -338,7 +347,7 @@ program
       return;
     }
 
-    const { grade, score, byImpact, wcagAAViolations, rules, totalViolations } = result.report;
+    const { grade, score, byImpact, wcagAAViolations, rules, totalViolations, cappedBy } = result.report;
     const gradeColor =
       grade === "A" || grade === "B"
         ? chalk.cyan
@@ -348,6 +357,10 @@ program
 
     console.log("");
     console.log(`  Grade: ${gradeColor.bold(grade)}  Score: ${chalk.bold(`${score}/100`)}`);
+    if (cappedBy) {
+      // Without this, "Grade C, Score 98" reads as a bug in the grader.
+      console.log(chalk.dim(`  Letter held at ${cappedBy.maxGrade}: a ${cappedBy.impact} WCAG A/AA failure caps the grade, whatever the score.`));
+    }
     console.log(chalk.dim(`  Scanned ${result.pagesVisited.length} public state(s)`));
     console.log("");
     console.log(chalk.bold("  Violations by Impact:"));
@@ -363,11 +376,59 @@ program
       console.log(chalk.bold("  Top Rules Found:"));
       for (const r of rules.slice(0, 6)) {
         const flag = r.wcagAA ? "" : chalk.dim(" (best-practice)");
-        console.log(`    [${r.impact}] ${chalk.cyan(r.id)}${flag} — ${r.help} (${r.nodes} node${r.nodes === 1 ? "" : "s"})`);
+        console.log(`    [${r.impact}] ${chalk.cyan(r.id)}${flag}: ${r.help} (${r.nodes} node${r.nodes === 1 ? "" : "s"})`);
       }
     }
 
     console.log("");
+  });
+
+// --- AI readiness command (deterministic, keyless, no browser) ---
+
+program
+  .command("ai-readiness")
+  .description("Check whether a site is ready for AI crawlers and agents: llms.txt, robots.txt rules, JSON-LD, server-rendered content, sitemap")
+  .argument("<url>", "Site URL to check")
+  .option("--json", "Output the raw JSON report")
+  .option("--allow-private", "Allow localhost / private-network targets. For your own dev server or staging box only.")
+  .option("--fail-on <level>", "Exit non-zero if any item is at this level or worse: warn or fail (default: always exit 0)")
+  .action(async (url: string, options: { json?: boolean; allowPrivate?: boolean; failOn?: string }) => {
+    if (options.failOn && options.failOn !== "warn" && options.failOn !== "fail") {
+      console.error(chalk.red("  --fail-on must be one of: warn, fail"));
+      process.exit(1);
+    }
+    try {
+      await assertUrlAllowed(url, { allowPrivate: options.allowPrivate });
+    } catch (error) {
+      if (error instanceof BlockedUrlError) {
+        console.error("");
+        console.error(chalk.red(`  ${error.message}`));
+        if (/private network/.test(error.message)) {
+          console.error(chalk.dim("  If this is your own app or staging box, re-run with --allow-private"));
+        }
+        console.error("");
+        process.exit(1);
+      }
+      throw error;
+    }
+
+    const report = await checkAiReadiness(url, { urlGuard: { allowPrivate: options.allowPrivate } });
+    const code = exitCodeFor(report, options.failOn as "warn" | "fail" | undefined);
+    if (options.json) {
+      console.log(JSON.stringify(report, null, 2));
+      process.exit(code);
+    }
+
+    console.log("");
+    console.log(chalk.bold(`  Personaudit v${pkg.version}`));
+    console.log(chalk.dim(`  AI readiness: ${url}`));
+    console.log("");
+    for (const line of formatReport(report).split("\n")) {
+      const color = line.startsWith("PASS") ? chalk.green : line.startsWith("WARN") ? chalk.yellow : line.startsWith("FAIL") ? chalk.red : chalk.dim;
+      console.log(`  ${color(line)}`);
+    }
+    console.log("");
+    process.exit(code);
   });
 
 // --- Auth command ---
@@ -386,7 +447,7 @@ program
     console.log(chalk.bold(`  Personaudit v${pkg.version}`));
     console.log(chalk.dim(`  Opening ${url} in a browser.`));
     console.log("");
-    console.log("  Sign in yourself, however you normally do — password, SSO, 2FA, a magic link.");
+    console.log("  Sign in yourself, however you normally do: password, SSO, 2FA, a magic link.");
     console.log(chalk.dim("  Your password is never sent to the AI. Only the resulting session is saved."));
 
     try {
@@ -406,7 +467,7 @@ program
 
     console.log("");
     console.log(chalk.green(`  Session saved to ${options.save}`));
-    console.log(chalk.yellow("  Treat that file like a password — anyone who has it is signed in as you."));
+    console.log(chalk.yellow("  Treat that file like a password. Anyone who has it is signed in as you."));
     console.log(chalk.dim(`  Use it:  personaudit run ${url} --session ${options.save}`));
     console.log("");
   });
@@ -426,11 +487,11 @@ program
   .option("--no-axe", "Skip axe-core accessibility scan")
   .option("--parallel", "Run personas concurrently (default)", true)
   .option("--sequential", "Run personas one at a time")
-  .option("--count <n>", "Auto-generate N personas from the URL")
+  .option("--count <n>", "Auto-generate N personas from the URL", positiveIntOption("--count", MAX_PERSONA_COUNT))
   .option("--describe <text>", "Generate personas from a text description")
   .option(
     "--allow-private",
-    "Allow localhost / private-network targets. For scanning your own app or staging box — only pass this for a site you own."
+    "Allow localhost / private-network targets. For scanning your own app or staging box. Only pass this for a site you own."
   )
   .option(
     "--session <file>",
@@ -449,7 +510,7 @@ program
     axe: boolean;
     parallel: boolean;
     sequential: boolean;
-    count?: string;
+    count?: number;
     describe?: string;
     allowPrivate?: boolean;
     session?: string;
@@ -462,6 +523,12 @@ program
 
     if (options.failOnTaskRegression && !options.taskBaseline) {
       console.error(chalk.red("  --fail-on-task-regression needs --task-baseline <file>"));
+      process.exit(1);
+    }
+    // A gate with nothing to compare against has not passed. Exiting 0 let a typo'd path, or a
+    // baseline never committed, pass CI forever (ENG-003). Checked before any model call.
+    if (options.failOnTaskRegression && !options.updateTaskBaseline && options.taskBaseline && !fs.existsSync(options.taskBaseline)) {
+      console.error(chalk.red(`  Task gate cannot run: no task baseline at ${options.taskBaseline}. Create and commit one with --update-task-baseline.`));
       process.exit(1);
     }
     // Validated before any model call so a malformed file fails in seconds, not after the run.
@@ -516,7 +583,7 @@ program
       const live = await sessionIsLive(url, options.session, { allowPrivate: options.allowPrivate });
       if (!live) {
         console.error("");
-        console.error(chalk.red("  That session no longer signs you in — it has probably expired."));
+        console.error(chalk.red("  That session no longer signs you in. It has probably expired."));
         console.error(chalk.dim(`  Refresh it with:  personaudit auth ${url} --save ${options.session}`));
         console.error(chalk.dim("  Continuing would audit the login page and report its issues as your app's."));
         console.error("");
@@ -534,7 +601,7 @@ program
     let personas: Persona[];
 
     if (options.count) {
-      const count = parseInt(options.count, 10);
+      const count = options.count;
       const genSpinner = ora(`Generating ${count} personas from URL...`).start();
       try {
         personas = await generatePersonasFromUrl(url, count, {
@@ -583,8 +650,8 @@ program
             console.error(
               chalk.dim(
                 replacement
-                  ? `  Use "${replacement}" instead. We no longer simulate disabled users —
-  accessibility is measured by axe-core at every state reached.
+                  ? `  Use "${replacement}" instead. We no longer simulate disabled users.
+  Accessibility is measured by axe-core at every state reached.
   See docs/PLAN-2026-07-15-repositioning.md`
                   : `  It was removed: colour contrast is checked deterministically by axe-core,
   which is more reliable than a model roleplaying a disability.
@@ -618,6 +685,8 @@ program
     // Track spinners per persona
     const spinners = new Map<string, ReturnType<typeof ora>>();
 
+    // Opt-in agent tracing (PERSONAUDIT_SENTRY_DSN). No-op when unset.
+    await initTracing();
     const result = await runMultiPersonaTest({
       url,
       personas,
@@ -667,7 +736,7 @@ program
           }
         }
       },
-    });
+    }).finally(() => flushTracing()); // before any process.exit below drops buffered spans
 
     console.log("");
 
@@ -701,11 +770,11 @@ program
     const groupSev = (s: string) => axeGroups.filter((g) => g.severity === s).length;
     console.log(
       `  Accessibility: ${axeGroups.length} failing rule${axeGroups.length === 1 ? "" : "s"}` +
-        chalk.dim(` (${groupSev("critical")} critical, ${groupSev("serious")} serious) across ${result.axeFindings.length} elements — axe-core`),
+        chalk.dim(` (${groupSev("critical")} critical, ${groupSev("serious")} serious) across ${result.axeFindings.length} elements · axe-core`),
     );
     console.log(
       `  UX observations: ${uxFindings.length}` +
-        chalk.dim(` (${sev(uxFindings, "critical")} critical, ${sev(uxFindings, "serious")} serious) — AI judgement`),
+        chalk.dim(` (${sev(uxFindings, "critical")} critical, ${sev(uxFindings, "serious")} serious) · AI judgement`),
     );
     console.log(chalk.dim(`  Report: ${result.reportPath}`));
     console.log("");
@@ -715,10 +784,18 @@ program
     // --update-task-baseline: snapshot current outcomes, exit clean.
     if (options.updateTaskBaseline) {
       const baselinePath = options.taskBaseline ?? "./personaudit-task-baseline.json";
-      const snapshot = taskBaselineFromResults(result.personas, { url, createdAt: new Date().toISOString() });
+      let previousBaseline: TaskBaseline | null = null;
+      if (fs.existsSync(baselinePath)) {
+        try {
+          previousBaseline = taskBaselineSchema.parse(JSON.parse(fs.readFileSync(baselinePath, "utf8")));
+        } catch {
+          console.log(chalk.yellow(`  Existing baseline at ${baselinePath} could not be read; writing a fresh one.`));
+        }
+      }
+      const snapshot = taskBaselineFromResults(result.personas, { url, createdAt: new Date().toISOString() }, previousBaseline);
       fs.writeFileSync(baselinePath, JSON.stringify(snapshot, null, 2));
       console.log(chalk.green(`  Task baseline written to ${baselinePath} (${Object.keys(snapshot.tasks).length} persona goals)`));
-      if (errored > 0) console.log(chalk.yellow(`  ${errored} errored run(s) left out of the baseline.`));
+      if (errored > 0) console.log(chalk.yellow(`  ${errored} errored run(s) kept their previous baseline entry, if any.`));
       console.log("");
       return;
     }
@@ -726,9 +803,10 @@ program
     // --fail-on-task-regression: the CI gate. Fail only when a goal that achieved in the baseline no longer does.
     if (options.failOnTaskRegression) {
       if (!taskBaseline) {
-        console.log(chalk.yellow(`  No task baseline at ${options.taskBaseline} yet, so nothing can regress. Create one with --update-task-baseline.`));
+        // Unreachable after the pre-run check; kept fail-closed in case the file vanished mid-run.
+        console.log(chalk.red(`  Task gate cannot run: no task baseline at ${options.taskBaseline}.`));
         console.log("");
-        return;
+        process.exit(1);
       }
       const gate = evaluateTaskGate(taskStatuses(result.personas), taskBaseline);
       if (gate.newlyAchieved.length > 0) {
@@ -758,14 +836,14 @@ program
   .command("generate")
   .description("Generate personas for a URL without running tests")
   .argument("<url>", "URL to generate personas for")
-  .option("--count <n>", "Number of personas to generate", "4")
+  .option("--count <n>", "Number of personas to generate", positiveIntOption("--count", MAX_PERSONA_COUNT), 4)
   .option("--describe <text>", "Generate personas from a text description instead of URL analysis")
   .option("--allow-private", "Allow localhost / private-network targets. For your own app or staging box.")
   .option("--session <file>", "Saved session from `personaudit auth`, so personas are derived from the signed-in app.")
   .option("--save", "Write the personas into ./mpersonas/ so you can edit and commit them")
-  .action(async (url: string, options: { count: string; describe?: string; allowPrivate?: boolean; session?: string; save?: boolean }) => {
+  .action(async (url: string, options: { count: number; describe?: string; allowPrivate?: boolean; session?: string; save?: boolean }) => {
     requireModelKey("generate");
-    const count = parseInt(options.count, 10);
+    const count = options.count;
     const spinner = ora(`Generating ${count} personas...`).start();
 
     try {
@@ -783,7 +861,7 @@ program
       for (const persona of personas) {
         if (options.save) saved.push(saveCustomPersona(persona));
         console.log(`  ${chalk.cyan(persona.id)}`);
-        console.log(`    ${persona.name} — ${persona.description}`);
+        console.log(`    ${persona.name}: ${persona.description}`);
         console.log(
           chalk.dim(
             `    Tech: ${persona.techProficiency}/5 | Steps: ${persona.maxSteps} | ${persona.isMobile ? "Mobile" : "Desktop"} | ${persona.connectionSpeed}`
@@ -848,7 +926,7 @@ program
       if (!persona) continue;
       const customTag = isCustomPersona(id) ? chalk.yellow(" [custom]") : "";
       console.log(`  ${chalk.cyan(id)}${customTag}`);
-      console.log(`    ${persona.name} — ${persona.description}`);
+      console.log(`    ${persona.name}: ${persona.description}`);
       console.log(
         chalk.dim(
           `    Tech: ${persona.techProficiency}/5 | Steps: ${persona.maxSteps} | ${persona.isMobile ? "Mobile" : "Desktop"} | ${persona.connectionSpeed}`
@@ -1001,7 +1079,7 @@ program
       console.log("");
       console.log(chalk.green(`Saved persona: ${id} (${name})`));
       console.log(chalk.dim(`  File: ${savedTo}`));
-      console.log(chalk.dim("  Commit it — personas belong with the code they describe."));
+      console.log(chalk.dim("  Commit it: personas belong with the code they describe."));
     } finally {
       rl.close();
     }
@@ -1024,14 +1102,30 @@ program
       process.exit(1);
     }
 
-    deleteCustomPersona(id);
+    try {
+      deleteCustomPersona(id);
+    } catch (error) {
+      // A file saved before the id rule loads and runs, but its id fails validation here.
+      console.error(chalk.red(`  ${error instanceof Error ? error.message : String(error)}`));
+      console.error(chalk.dim("  Delete its JSON file under ./mpersonas/ (or ~/.mpersonas/personas/) by hand."));
+      process.exit(1);
+    }
     console.log(chalk.green(`Deleted custom persona: ${id}`));
   });
+
+// Before the action, so the question never competes with a spinner.
+program.hook("preAction", async (_program, command) => {
+  if (["scan", "grade", "auth"].includes(command.name())) await offerBrowserInstall();
+});
 
 program.parseAsync().catch((error: unknown) => {
   if (error instanceof BrowserMissingError) {
     console.error(chalk.red(`  ${error.message}`));
     process.exit(1);
   }
-  throw error;
+  // Expected failures (an entry URL that 404s, a failed scan) get one red line, not a stack.
+  // Exit 1 is error; 2 stays reserved for gate failures.
+  console.error(chalk.red(`  ${error instanceof Error ? error.message : String(error)}`));
+  if (process.env.DEBUG && error instanceof Error && error.stack) console.error(chalk.dim(error.stack));
+  process.exit(1);
 });

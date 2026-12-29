@@ -25,9 +25,13 @@ export function xShareUrl(text: string, resultUrl: string): string {
   return `https://x.com/intent/post?text=${encodeURIComponent(text)}&url=${encodeURIComponent(resultUrl)}`;
 }
 
-/** Path to the grade form prefilled with a URL for a re-grade. */
-export function regradePath(entryUrl: string): string {
-  return `/grade?url=${encodeURIComponent(entryUrl)}`;
+/**
+ * Path to the grade form prefilled with a URL for a re-grade. Pass the finished grade's token
+ * and the new result shows what changed since it.
+ */
+export function regradePath(entryUrl: string, fromToken?: string): string {
+  const path = `/grade?url=${encodeURIComponent(entryUrl)}`;
+  return fromToken ? `${path}&from=${encodeURIComponent(fromToken)}` : path;
 }
 
 /**
@@ -35,7 +39,7 @@ export function regradePath(entryUrl: string): string {
  * with the version of the installed engine. Keep this in step with the axe-core the
  * crawler runs (a test compares it to the installed package).
  */
-export const AXE_DOCS_VERSION = "4.13";
+export const AXE_DOCS_VERSION = "4.14";
 
 export function dequeRuleUrl(ruleId: string): string {
   return `https://dequeuniversity.com/rules/axe/${AXE_DOCS_VERSION}/${encodeURIComponent(ruleId)}`;
